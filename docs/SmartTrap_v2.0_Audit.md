@@ -1,0 +1,862 @@
+# SmartTrap v2.0 — Code Audit & Remediation Plan
+
+**Audit date:** 2026-07-16
+**Scope:** `SmartTrap.ino` (1,399 lines), `mobile/` (React Native app, 9 source files),
+`docs/SmartTrap_v2.0_BLE_Protocol.md`, `README.md`
+**Baseline:** working tree at time of audit — **no commits exist in this repository**
+**Method:** static review of both sides of the BLE contract, cross-checked against the
+ESP32 Arduino core (3.3.10) sources and the NimBLE-Arduino 1.4.x API. Findings marked
+*bench* require hardware to confirm and are called out as such.
+
+---
+
+## 1. Verdict
+
+This is a genuinely complete v2.0, not a prototype. The button and LCD are gone, the wire
+contract is written down, and the app implements it faithfully — every command name,
+`PREFIX:key=val` shape, and parser offset in `mobile/src/ble/protocol.ts` matches what the
+firmware emits. That cross-side consistency is the part teams usually get wrong, and it is
+right here.
+
+**The core architecture is the correct call.** Splitting the radios — BLE for
+control/status/CSVs, on-demand WiFi SoftAP for the 300–500 KB JPEG bursts — is the right
+answer, and choosing NimBLE over Bluedroid is what makes BLE fit in RAM alongside the
+camera framebuffers. That was the stated reason BLE was cut in v1.5; v2.0 addresses it
+head-on.
+
+**But the app does not currently work past the Dashboard, and the firmware has two
+data-corruption paths.** Five findings are release-blocking:
+
+| # | Finding | Effect |
+|---|---------|--------|
+| **F1 / M1** | BLE pairing is never triggered | Every authenticated command fails. Files + Settings are dead. |
+| **M3** | Android 12+ scan returns zero devices | The app cannot find the trap at all on modern Android. |
+| **M2** | `ERROR:` responses are dropped by the app | First error wedges the UI until app restart. Cancel does nothing. |
+| **F8** | USB MSC races with the device's own FATFS writes | SD card corruption — cross-linked clusters, unmountable card. |
+| **F2** | Heap allocation inside a critical section | Intermittent field hang with no diagnostic. |
+
+The good news: F1 is a few characters of NimBLE flags, and F1/M1 are the same bug seen
+from two sides. The estimated total remediation is **2–3 focused days**, most of it in
+Phases 1 and 2 below.
+
+---
+
+## 2. Findings
+
+Severity: **CRITICAL** = blocks release or corrupts data · **HIGH** = fails in normal field
+use · **MEDIUM** = fails under specific conditions · **LOW** = latent / quality.
+
+### 2.1 Firmware — BLE & connectivity
+
+---
+
+#### F1 · CRITICAL · Pairing is never triggered; every protected command fails
+`SmartTrap.ino:898-904`
+
+The firmware configures bonding correctly — `setSecurityAuth(true, true, true)`,
+`setSecurityIOCap(BLE_HS_IO_DISPLAY_ONLY)`, `setSecurityPasskey(BLE_PASSKEY)` — and
+`isAuthed()` (`:951-954`) gates `LIST`/`CD`/`GET`/`DELETE`/`RESET`/`SETTIME`/`WIFI`/`USB`
+behind `bleEncrypted`. But `bleEncrypted` only flips in `onAuthenticationComplete`, and
+**nothing ever causes that callback to fire.**
+
+In BLE, a peripheral triggers pairing by marking a characteristic as requiring encryption;
+the central hits *Insufficient Authentication* and prompts the user for the passkey. Both
+characteristics here are declared with plain flags:
+
+```cpp
+bleNotifyCh = svc->createCharacteristic(BLE_NOTIFY_UUID,
+    NIMBLE_PROPERTY::NOTIFY | NIMBLE_PROPERTY::READ);        // no READ_ENC
+NimBLECharacteristic* cmdCh = svc->createCharacteristic(BLE_CMD_UUID,
+    NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);     // no WRITE_ENC
+```
+
+Verified: `_ENC`, `_AUTHEN`, and `startSecurity` appear **nowhere** in the firmware. NimBLE
+1.4.x does not send a Security Request on connect on its own, and neither iOS nor Android
+initiates pairing spontaneously. So `bleEncrypted` stays `false` forever.
+
+The legacy `AUTH:<password>` path (`:968-972`) would rescue this, but the app never sends
+it — `AUTH` appears nowhere in `mobile/src/` (see **M1**). There is no fallback.
+
+**Failure scenario:** user connects → Dashboard populates normally (because `STATUS`,
+`DIAG`, `DETECTIONS`, `PING` are deliberately unauthenticated) → taps **Files** →
+`ERROR:AuthRequired` → infinite spinner. The Dashboard working is what makes this bug hard
+to spot: it looks like a connected, healthy device.
+
+**Fix:** add the encryption flag to the command characteristic. This forces pairing on
+first write, which is the intended design:
+
+```cpp
+bleNotifyCh = svc->createCharacteristic(BLE_NOTIFY_UUID,
+    NIMBLE_PROPERTY::NOTIFY | NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::READ_ENC);
+NimBLECharacteristic* cmdCh = svc->createCharacteristic(BLE_CMD_UUID,
+    NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR | NIMBLE_PROPERTY::WRITE_ENC);
+```
+
+**Caveat:** this makes *all* writes require encryption, including the open `STATUS`/`PING`
+commands. That is likely acceptable — and arguably better, since §3 of the protocol doc's
+"identify before pairing" goal is already served by the advertised device name. If
+pre-bond `STATUS` must genuinely stay open, split it onto a second unencrypted
+write characteristic rather than weakening the gate. **Update the protocol doc §3 either
+way** — it currently describes a security model the code does not implement.
+
+---
+
+#### F2 · CRITICAL · Heap allocation inside a critical section → deadlock
+`SmartTrap.ino:927-948`
+
+`bleQueueCommand` runs on the NimBLE host task and assigns an Arduino `String` into the
+ring buffer while holding a `portMUX` spinlock with interrupts disabled:
+
+```cpp
+portENTER_CRITICAL(&cmdMux);
+int next = (cmdHead + 1) % CMD_QUEUE_LEN;
+if (next != cmdTail) {
+    cmdQueue[cmdHead] = cmd;      // String::operator= → malloc/realloc
+    cmdHead = next;
+}
+portEXIT_CRITICAL(&cmdMux);
+```
+
+`processBLECommands` has the same problem on the read side (`cmd = cmdQueue[cmdTail]` is a
+`String` copy → `malloc`). The ESP-IDF heap has its own lock; taking it with interrupts
+disabled on that core risks deadlock, and allocating in a critical section violates the
+FreeRTOS contract outright.
+
+**Failure scenario:** works in every bench test, then hangs after a week in the field with
+no serial output and no watchdog trace. This is the worst possible failure mode for a
+device mounted on a pole in a maize field.
+
+**Fix:** replace the `String[]` ring with fixed `char` buffers so nothing allocates inside
+the lock:
+
+```cpp
+#define CMD_QUEUE_LEN  16
+#define CMD_MAX_LEN    128
+char cmdQueue[CMD_QUEUE_LEN][CMD_MAX_LEN];
+
+void bleQueueCommand(const char* cmd) {
+    portENTER_CRITICAL(&cmdMux);
+    int next = (cmdHead + 1) % CMD_QUEUE_LEN;
+    bool full = (next == cmdTail);
+    if (!full) {
+        strlcpy(cmdQueue[cmdHead], cmd, CMD_MAX_LEN);   // no heap
+        cmdHead = next;
+    }
+    portEXIT_CRITICAL(&cmdMux);
+    if (full) bleSend("ERROR:Busy");                    // see F4 — don't drop silently
+    if (strcmp(cmd, "GETCANCEL") == 0) getCancel = true;
+}
+```
+
+*Note:* the surrounding design is otherwise **correct and worth preserving** — the
+`onWrite` callback only enqueues, and all real work (FS, BLE sends) happens in `loop()`.
+That is exactly right. Only the allocation needs to go.
+
+---
+
+#### F3 · HIGH · The 23-MTU fallback silently corrupts every download
+`SmartTrap.ino:1095-1097`
+
+The chunk math is correct and then the clamp undoes it:
+
+```cpp
+int rawChunk = ((int)bleMTU - 3 - 8) / 2;
+if (rawChunk < 8)   rawChunk = 8;      // ← this line is the bug
+if (rawChunk > 240) rawChunk = 240;
+```
+
+At the default `bleMTU = 23`, max notification payload is `MTU - 3` = **20 bytes**. The
+formula correctly yields 6; the clamp then forces 8, producing
+`"DATA:"` (5) + 16 hex chars + `"\n"` (1) = **22 bytes**. NimBLE truncates to 20. Two bytes
+vanish from every chunk, silently, and the reassembled file is garbage.
+
+`docs/SmartTrap_v2.0_BLE_Protocol.md` §2 explicitly promises this fallback works: *"If
+negotiation fails the app falls back to 23-byte (20-byte payload) chunks."* It does not.
+
+**Why it hides:** MTU negotiation to 517 normally succeeds, so this only bites when
+negotiation fails or is delayed — and then it corrupts rather than errors.
+
+**Fix:** lower the floor to what a 23-byte MTU can actually carry, and derive it rather
+than hard-coding:
+
+```cpp
+// payload = MTU-3; "DATA:" = 5, "\n" = 1; hex doubles each byte.
+int rawChunk = ((int)bleMTU - 3 - 6) / 2;
+if (rawChunk < 1)   rawChunk = 1;
+if (rawChunk > 240) rawChunk = 240;
+```
+
+At MTU 23 this gives 7 → `5 + 14 + 1 = 20` bytes. Exact fit.
+
+**Consider:** switching `DATA:` from hex to **base64** is a ~33% overhead instead of 100%,
+roughly doubling BLE download throughput for a few lines of change on each side. Worth
+doing while this code is already open.
+
+---
+
+#### F4 · MEDIUM · Long blocking operations + a 7-deep queue that drops silently
+`SmartTrap.ino:713-759`, `:930-933`, `:1101-1112`
+
+`recordEvent()` blocks `loop()` for **~10.8 s** (10 frames × 1000 ms + warmup + tail), and
+`cmdGet` streams a whole file inside `loop()` with `delay(6)` per chunk. Neither
+`processBLECommands()` nor `httpServer.handleClient()` runs during those windows. The ring
+buffer holds 7 (`CMD_QUEUE_LEN 8`), and `bleQueueCommand` **silently discards** on
+overflow — no error to the phone.
+
+**Failure scenario:** a moth triggers a burst while the user is browsing files; the phone's
+commands are dropped without response; the app spins forever (compounded by **M2**).
+Concurrent HTTP downloads time out.
+
+**Fix:** deepen the queue to 16 and return `ERROR:Busy` on overflow (folded into the F2
+patch above). Also add a download watchdog on the app side (**M2**). Longer term, moving
+the burst capture off `loop()` onto its own task is the real fix, but the queue + error
+response is sufficient for v2.0.
+
+---
+
+#### F5 · MEDIUM · `SETTIME` marks a nonexistent RTC as healthy
+`SmartTrap.ino:1153-1164`
+
+```cpp
+if (sscanf(iso.c_str(), "%d-%d-%d %d:%d:%d", &y, &mo, &d, &h, &mi, &s) == 6) {
+    rtc.adjust(DateTime(y, mo, d, h, mi, s));
+    rtcOK = true;               // ← unconditional, even if rtc.begin() failed
+```
+
+If the DS3231 is absent or the I²C bus is broken, `rtcOK` is `false` after init — until a
+`SETTIME:` from the app flips it to `true` regardless. Every subsequent `rtc.now()` returns
+garbage: `getDatePath()` → `/events/20000101`, all CSV timestamps bogus, `DIAG` reports
+`rtc=OK`, and with scheduled sleep enabled `isWithinActiveHours()` makes sleep decisions on
+that garbage.
+
+**Fix:**
+
+```cpp
+if (!rtcOK && !rtc.begin()) { bleSend("ERROR:NoRTC"); return; }
+// ... adjust, then verify the write stuck before trusting it
+rtcOK = true;
+```
+
+---
+
+#### F6 · LOW · Unsanitized path in the HTTP file handler
+`SmartTrap.ino:1246-1254`
+
+`httpHandleFile` passes `?path=` straight to `SD_MMC.open` with no normalization —
+`/file?path=/../../secret` reads anything on the card. Mitigated by WPA2 on the SoftAP and
+the fact that the card holds only trap data, so this is low-risk in practice. Still worth a
+prefix check (`path` must start with `/events`, `/logs`, or `/daily`, and must not contain
+`..`) since the fix is three lines.
+
+---
+
+#### F7 · LOW · NimBLE version pin will not compile on a fresh install
+`README.md:145`, `SmartTrap.ino:852-873`
+
+The code uses NimBLE-Arduino **1.4.x** callback signatures (`onConnect(NimBLEServer*)`,
+`onAuthenticationComplete(ble_gap_conn_desc*)`). Library Manager now ships **2.x** by
+default, where these changed to `onConnect(NimBLEServer*, NimBLEConnInfo&)` etc. A new
+contributor following the README gets compile errors.
+
+**Fix:** state the exact version in the README (*"install NimBLE-Arduino **1.4.3**, not
+2.x"*), and add a compile-time guard:
+
+```cpp
+#include <NimBLEDevice.h>
+#if defined(NIMBLE_VERSION_MAJOR) && NIMBLE_VERSION_MAJOR >= 2
+#error "SmartTrap v2.0 requires NimBLE-Arduino 1.4.x. Uninstall 2.x via Library Manager."
+#endif
+```
+
+---
+
+### 2.2 Firmware — core
+
+---
+
+#### F8 · CRITICAL · USB Mass Storage races with the device's own filesystem writes
+`SmartTrap.ino:394-423`, `:1345`
+
+`startUSBMassStorage()` sets `usbMscMode = true` — and that flag gates **only deep sleep**
+(`:1345`). Verified: those are its only three references in the file. Nothing disarms the IR
+interrupt, and nothing blocks FS writes.
+
+So after the app sends `USB`, `loop()` keeps detecting moths and writing JPEGs through the
+device's mounted FATFS while the host writes **raw sectors** through `onMscWrite` (which
+bypasses FATFS entirely). Both sides cache FAT and directory state independently.
+
+**Failure scenario:** the user mounts the trap over USB to copy images off; a moth triggers
+a burst mid-copy; the device's FATFS flushes a stale FAT/directory sector over the host's
+(or vice versa) → cross-linked clusters, lost files, or an unmountable card. This also
+manufactures exactly the malformed-CSV input that triggers **F10**.
+
+**Fix:** make MSC mode exclusive. Simplest correct version — MSC until reboot:
+
+```cpp
+bool startUSBMassStorage() {
+    if (!sdOK) return false;
+    irInterruptDisable();          // stop new detections
+    irLedOff();
+    while (isRecording) delay(10); // let an in-flight burst finish
+    usbMscMode = true;
+    // ... existing MSC init
+}
+```
+
+…and guard the write paths (`recordEvent`, `logDetection`, `logBeamWarning`,
+`checkAndTakeDailyPhoto`) with `if (usbMscMode) return;`.
+
+---
+
+#### F9 · CRITICAL · `sdMutex` is dead code — it protects nothing
+`SmartTrap.ino:197`, `:516`
+
+```
+197: SemaphoreHandle_t sdMutex = NULL;
+516:     if (sdMutex == NULL) sdMutex = xSemaphoreCreateMutex();
+```
+
+Verified: those are the **only two references in the entire file.** There is not a single
+`xSemaphoreTake` or `xSemaphoreGive` anywhere. Every SD access — `recordEvent`,
+`logDetection`, `logBeamWarning`, `restoreDetectionCount`, the MSC callbacks, BLE
+`cmdGet`/`cmdList`, and all three HTTP handlers — is completely unsynchronized across the
+loop task, the TinyUSB task, and the WebServer.
+
+This is worse than having no mutex, because the declaration signals to the next reader that
+SD access *is* protected.
+
+**Fix — pick one and be explicit about it:**
+- **(a)** Take/give it around every FS access. Correct, but `cmdGet` holds it for the length
+  of a whole file transfer, which will starve `recordEvent`.
+- **(b) Recommended:** delete `sdMutex` entirely and make the concurrent contexts mutually
+  exclusive by construction — MSC becomes exclusive (**F8**), and BLE/HTTP file reads
+  already run on the loop task. Then document that invariant in a comment where the mutex
+  used to be, so the next person doesn't re-add one.
+
+---
+
+#### F10 · HIGH · Count recovery reads the CSV one byte at a time, unbounded
+`SmartTrap.ino:526-544`
+
+```cpp
+while (file.available()) {
+    String line = file.readStringUntil('\n');   // one VFS read() per byte
+    if (firstLine) { firstLine = false; continue; }
+    if (line.length() > 0) lineCount++;
+}
+```
+
+Two concrete failures:
+
+- **Scale:** a season's log (~100k rows × ~70 B ≈ 7 MB) means millions of single-byte VFS
+  reads, blocking `setup()` for **minutes** before BLE ever starts advertising. The user
+  sees a trap that won't appear in the scan list.
+- **Malformed input:** a CSV with no newline — exactly what **F8** produces — grows the
+  `String` toward the whole file size. Arduino `String` allocates from internal heap
+  (~300 KB), so the allocation fails, the String self-invalidates, and the loop still
+  grinds to EOF → long hang, then `detectionCount = 0`. **The count silently resets to
+  zero, which is data loss in the thing the device exists to measure.**
+
+Separately, the count is *"number of data lines"*, so it under-reports if rows were ever
+deleted and resets to 0 if the file is missing.
+
+**Fix:** `seek()` to the last ~512 bytes and parse the `detection_num` field out of the last
+complete row — O(1) regardless of log size, and it reads the authoritative value rather than
+inferring it:
+
+```cpp
+void restoreDetectionCount() {
+    if (!sdOK) { detectionCount = 0; return; }
+    File f = SD_MMC.open("/logs/detections.csv", FILE_READ);
+    if (!f) { detectionCount = 0; return; }
+    size_t sz = f.size();
+    size_t back = sz > 512 ? 512 : sz;
+    f.seek(sz - back);
+    char buf[513];
+    int n = f.read((uint8_t*)buf, back);
+    f.close();
+    if (n <= 0) { detectionCount = 0; return; }
+    buf[n] = '\0';
+    // walk back to the start of the last non-empty line, parse field 2
+    ...
+}
+```
+
+---
+
+#### F11 · MEDIUM · Microphone is allocated but never enabled; `DIAG` reports `mic=OK`
+`SmartTrap.ino:589-608`, `:1027`
+
+Verified: `i2s_channel_enable()` appears **zero times** in the file. No audio is ever
+captured — `recordEvent` passes `""` as the audio path (`:741`). Yet `micOK = true` and
+`DIAG` reports `mic=OK` to the app. The channel holds DMA buffers for nothing, and
+`prepareSleep()` calls `i2s_channel_disable()` on a never-enabled channel →
+`ESP_ERR_INVALID_STATE` (return value ignored).
+
+**Fix:** decide whether audio is in scope for v2.0. If not, drop the mic init entirely and
+reclaim the RAM — that RAM is exactly what BLE + WiFi coexistence needs. If yes, enable and
+read the channel. Either way, stop reporting `mic=OK` for a mic that captures nothing; the
+`audio_file` column in `detections.csv` should go too, or be filled.
+
+---
+
+#### F12 · MEDIUM · `onMscRead` performs an FS operation on every sector read
+`SmartTrap.ino:384-386`
+
+A pointless open/close of the FS root on every single READ10 — a large throughput hit on
+USB transfers *and* an FS operation issued from the TinyUSB task concurrently with `loop()`'s
+FS operations (see **F8**). **Fix:** delete it.
+
+---
+
+#### F13 · MEDIUM · MSC callbacks ignore `offset` and silently truncate
+`SmartTrap.ino:388-390`, `:397-399`
+
+`bufsize / sectorSize` truncates: if `bufsize < sectorSize` the loop body never executes and
+the function still returns `bufsize`, claiming success — while `onMscRead` leaves `buffer`
+uninitialized (host reads garbage) and `onMscWrite` discards the data outright. `offset` is
+never applied; the vendor example (`libraries/USB/examples/USBMSC/USBMSC.ino:114-122`) does
+honor it.
+
+Latent today because the default `CFG_TUD_MSC_EP_BUFSIZE == 512 == sectorSize` means
+`offset` is always 0 — but it is a silent-corruption trapdoor that opens the moment that
+config changes. **Fix:** honor `offset`; return `-1` on a non-sector-multiple `bufsize`
+instead of reporting success.
+
+---
+
+#### F14 · MEDIUM · `hasDetected` is read from the ISR but is not `volatile`
+`SmartTrap.ino:172` vs `:287`
+
+```
+169: volatile bool irTriggered = false;
+172: bool hasDetected = false;          // ← read from the ISR at :287
+```
+
+Written from loop context at `:752` and `:1149` (`cmdReset`). Unlike its neighbours
+`irTriggered` / `lastIRTime` / `lastDetectionTime`, it is a plain `bool`, so the compiler may
+reorder or sink the stores. It works today by luck — the ISR happens to reload it per call.
+It is still a real violation of the ISR memory contract, and the kind that changes behaviour
+on a compiler or optimization-level bump.
+
+**Fix:** `volatile bool hasDetected = false;`
+
+---
+
+#### F15 · LOW · No state survives deep sleep → duplicate daily photo, lost cooldown
+`SmartTrap.ino:191-192`
+
+Verified: `RTC_DATA_ATTR` appears **zero times** in the file. `lastPhotoDayTaken` /
+`lastPhotoHourTaken` reset to `-1` on every boot, so a wake landing inside
+`DAILY_PHOTO_HOUR` retakes the photo and appends a second `daily_photos.csv` row for that
+hour. `hasDetected` / `lastDetectionTime` also reset, losing the 60 s cooldown.
+
+`ENABLE_SCHEDULED_SLEEP` is currently `false` (`:147`), so **the entire sleep path is dead
+code today** — this is latent until sleep is enabled, which the README's power table
+implies is the intended deployment mode. **Fix:** `RTC_DATA_ATTR` on those four variables.
+
+---
+
+#### F16 · LOW · `irLedOff()`'s `digitalWrite` is a verified no-op
+`SmartTrap.ino:310-311`
+
+In core 3.3.10, `__digitalWrite` requires `perimanGetPinBus(pin, ESP32_BUS_TYPE_GPIO)` to be
+non-NULL, but `ledcDetach` → `perimanClearPinBus` leaves the pin with no registered bus.
+Both calls log `"IO 43 is not set as GPIO"` and return. The LEDs *do* go off — but only
+accidentally, because `ledcDetachBus` → `pinMatrixOutDetach` routes the (reset-default 0)
+`GPIO_OUT` register to a still-output-enabled pin. Correct behaviour for the wrong reason,
+which will break silently on a core upgrade.
+
+**Fix:** `pinMode(pin, OUTPUT);` before `digitalWrite(pin, LOW);`
+
+---
+
+#### F17 · LOW · Daily-photo failure retries with no backoff for a full hour
+`SmartTrap.ino:807-812`
+
+On capture failure the code resets `lastPhotoDayTaken`/`lastPhotoHourTaken` to `-1`, so
+`loop()` (10 ms cadence) retries every iteration until the hour rolls over — each attempt
+costing 2× `esp_camera_fb_get()` + 200 ms, spamming serial and starving IR/BLE handling for
+an hour. **Fix:** an "attempted this hour" flag, or a retry counter with backoff.
+
+---
+
+#### F18 · LOW · `prepareSleep()` leaves the SD card powered
+`SmartTrap.ino:1309-1318`
+
+No `SD_MMC.end()` before `esp_deep_sleep_start()`, so the card stays selected and drawing
+current — partly defeating the 14 µA figure in the README's power table. Not a corruption
+risk (files are closed after each write). **Fix:** add `SD_MMC.end()` to `prepareSleep()`.
+
+---
+
+### 2.3 Mobile app
+
+---
+
+#### M1 · CRITICAL · The app never authenticates — no fallback for F1
+`mobile/src/ble/protocol.ts:15-30`
+
+`Cmd` has no auth builder and no screen sends one; `AUTH` appears nowhere in `mobile/src/`.
+This is the app-side half of **F1**. Fixing F1 (firmware `_ENC` flags) resolves this without
+an app change, because the OS handles the passkey prompt.
+
+**If** you instead choose the legacy path, send `AUTH:smart2025` immediately after subscribe
+in `TrapClient.connect` — but note that ships a plaintext password over an unencrypted link,
+which is strictly worse. **Recommendation: fix F1, leave the app alone here.**
+
+---
+
+#### M2 · CRITICAL · `ERROR:` responses are dropped; the first error wedges the UI forever
+`mobile/src/ble/useTrap.tsx:77-118`, `mobile/src/screens/FilesScreen.tsx:30-33`
+
+The message switch in `useTrap` has **no `case 'error'`**. `TrapClient.emit` only intercepts
+`fileStart`/`fileData`/`fileEnd`/`cancelled` while `this.dl` is set. `FilesScreen` has no
+timeout and never clears `listing` on failure.
+
+**Failure scenario:** tap a file the firmware can't open → `ERROR:NoSuchFile` arrives → is
+parsed → is dropped on the floor → `dl` stays set forever. The progress bar freezes at 0%.
+**Cancel does nothing**, because the firmware's `getCancel` is only read inside the GET
+streaming loop, which isn't running. Every subsequent download is then blocked by both
+`if (progress) return` (`FilesScreen.tsx:36`) and `TrapClient.ts:184`'s *"already in
+progress"* — **until the app is force-quit.** The same wedge occurs if the trap drops
+mid-download.
+
+Note this compounds **F1** exactly: pre-fix, the very first Files tap produces
+`ERROR:AuthRequired`, which is dropped, so the user sees a spinner rather than an error
+message — which is why F1 presents as "the app is broken" rather than "pairing is required".
+
+**Fix — three parts:**
+1. Add `case 'error'` in `useTrap` that clears `listing`, surfaces the reason to the UI, and
+   rejects any in-flight download.
+2. Have `TrapClient.emit` reject `this.dl` on `kind === 'error'`.
+3. Add a watchdog in `TrapClient.downloadFile` — reject if no `fileData` arrives for ~10 s —
+   and reject `dl` from the `onDisconnected` handler.
+
+---
+
+#### M3 · CRITICAL · Android 12+ BLE scan returns zero devices
+`mobile/src/ble/permissions.ts:9-18`, `mobile/app.json:26-28`
+
+On API 31+ the app requests only `BLUETOOTH_SCAN` and `BLUETOOTH_CONNECT`, never
+`ACCESS_FINE_LOCATION`. But `app.json` declares a **plain** `BLUETOOTH_SCAN` with no
+`usesPermissionFlags="neverForLocation"` — *and* declares `ACCESS_FINE_LOCATION`. Android
+only exempts an app from FINE_LOCATION when `neverForLocation` is asserted; without it, scan
+results are withheld until FINE_LOCATION is granted at runtime, which the app never asks for.
+
+**Failure scenario:** an Android 13 user grants both Bluetooth prompts, `startDeviceScan`
+fires zero callbacks, and the list sits on *"Scanning for traps…"* forever. Ordering is
+otherwise correct — `ScanScreen.tsx:18` does await permissions before scanning.
+
+**Fix (recommended):** assert `neverForLocation` and drop the location permission entirely —
+the app has no reason to want location:
+
+```jsonc
+// app.json — plugins
+["react-native-ble-plx", {
+  "isBackgroundEnabled": true,
+  "modes": ["central"],
+  "neverForLocation": true,
+  "bluetoothAlwaysPermission": "SmartTrap uses Bluetooth to connect to your moth trap."
+}]
+// and remove ACCESS_FINE_LOCATION + BLUETOOTH_SCAN from android.permissions
+```
+
+**Alternative:** keep FINE_LOCATION and request it alongside the BT permissions on API 31+.
+Worse UX (a location prompt for a moth trap invites denial), same result.
+
+---
+
+#### M4 · HIGH · Downloaded files are unreachable on iOS
+`mobile/src/screens/FilesScreen.tsx:42-47`
+
+Saves to `FileSystem.documentDirectory`, then alerts the user with a `file://` path.
+`app.json` sets neither `UIFileSharingEnabled` nor `LSSupportsOpeningDocumentsInPlace`, and
+`expo-sharing` is not a dependency — there is no `Sharing` or `Linking` import anywhere.
+
+The bytes→base64 conversion itself is **correct** (`Buffer.from(Uint8Array).toString('base64')`
++ `EncodingType.Base64`), and `res.name.split('/').pop()` correctly strips the full path the
+firmware sends in `FILE_START:<path>:<size>`.
+
+**Failure scenario:** the user downloads `detections.csv`, sees *"Saved to app storage"*, and
+has no way to get it off the phone. For a research device whose entire purpose is data
+collection, this makes the download feature ornamental.
+
+**Fix:** add `expo-sharing`; call `Sharing.shareAsync(dest)` after the write. Also set
+`UIFileSharingEnabled: true` so the Files app can see the folder.
+
+---
+
+#### M5 · HIGH · Downloads silently overwrite each other
+`mobile/src/screens/FilesScreen.tsx:44`
+
+Device paths are flattened into a single folder: `/events/20260715/img_001.jpg` and
+`/events/20260716/img_001.jpg` both land on `SmartTrap/img_001.jpg`. The second download
+destroys the first with no warning. Given the firmware names every burst frame with the
+same `_fNN` pattern per event dir, collisions are the norm, not the exception.
+
+**Fix:** mirror the device's subdirectory structure under `documentDirectory`, or prefix the
+filename with the event dir.
+
+---
+
+#### M6 · MEDIUM · Unhandled promise rejection on refresh
+`mobile/src/screens/DashboardScreen.tsx:21-28`
+
+`onRefresh` has `try`/`finally` with **no `catch`**; `refresh()` throws `'Not connected'`
+from `TrapClient.send`. It is wired to both a `RefreshControl` and a `Button`, neither of
+which consumes the returned promise. Trap goes out of range → pull to refresh → unhandled
+rejection → LogBox redbox in dev, silent failure in production. **Fix:** add a `.catch` that
+surfaces the disconnect.
+
+---
+
+#### M7 · MEDIUM · Unguarded await in the scan flow
+`mobile/src/screens/ScanScreen.tsx:18`, `:31`
+
+`await ensureBlePermissions()` sits **outside** the `try`, and `begin()` is called floating at
+`:31`. If `PermissionsAndroid.requestMultiple` throws — which some OEMs do on an undeclared
+permission, exactly the situation **M3** creates — it becomes an unhandled rejection instead
+of taking the `setError` path. **Fix:** move it inside the `try`; `void begin().catch(...)`.
+
+---
+
+#### M8 · MEDIUM · Android ≤11 doesn't check whether location *services* are on
+`mobile/src/ble/permissions.ts:21-24`
+
+The permission can be granted while the system location toggle is off, in which case BLE scan
+silently returns nothing — same dead-end as M3, different cause. **Fix:** check
+`hasServicesEnabledAsync` (expo-location) and prompt the user to enable it.
+
+---
+
+#### M9 · MEDIUM · `expo-dev-client` is missing but the start script requires it
+`mobile/package.json:7`
+
+`"start": "expo start --dev-client"` but `expo-dev-client` is not a dependency.
+`react-native-ble-plx` cannot run in Expo Go, so a dev build is mandatory — the flag without
+the package produces a launcher that won't deep-link back. **Fix:**
+`npx expo install expo-dev-client`.
+
+---
+
+#### M10 · LOW · No download timeout; no reject on disconnect
+`mobile/src/ble/TrapClient.ts:180-192`
+
+`downloadFile` never times out and `onDisconnected` doesn't reject `this.dl`, so a
+mid-transfer drop hangs the promise forever. Folded into the **M2** fix.
+
+---
+
+#### M11 · LOW · WiFi URL is inert; the hotspot is never torn down
+`mobile/src/screens/FilesScreen.tsx:124-127`
+
+The screen correctly instructs the user to join the SoftAP **manually in Settings** —
+nothing attempts a programmatic join, so there is no iOS `NEHotspotConfiguration`
+entitlement problem. Two real gaps: `wifi.url` renders as inert text (no `Linking.openURL`,
+so the user retypes `http://192.168.4.1/` by hand), and `wifiOff()` is never called on
+unmount or disconnect — leaving the trap's AP up and draining battery after the user tabs
+away. **Fix:** make the URL tappable; send `WIFI:OFF` on unmount/disconnect, and add a
+firmware-side idle timeout (see Phase 4) as the backstop, since the phone may simply walk
+away.
+
+---
+
+### 2.4 Documentation & repository
+
+- **D1 · The repository has no commits.** `git init` has been run; everything is untracked.
+  There is no rollback point and no history for a change this large. **This should be fixed
+  first** — see Phase 0.
+- **D2 · README links to files that don't exist here.** `smartTrap_client.png`,
+  `hardware.jpeg`, and four `docs/SmartTrap_v1.0_*.md` guides are referenced; only
+  `docs/SmartTrap_v2.0_BLE_Protocol.md` exists. This may be an artifact of a partial copy —
+  confirm against the full repo before "fixing".
+- **D3 · Protocol doc §2 documents the broken 23-MTU fallback** (**F3**) as working.
+- **D4 · Protocol doc §3 documents a security model the firmware doesn't implement**
+  (**F1**) — specifically the claim that read-only commands are allowed pre-bond, which is
+  moot when bonding never happens.
+
+---
+
+### 2.5 Hardware assumption to verify on the bench — *not a confirmed defect*
+
+**H1 · IR receiver polarity and AGC.** `IR_BEAM_BROKEN_STATE = LOW` (`:130`) is *internally*
+consistent — `FALLING` is the edge into `LOW`, so the ISR fires on entry to the state the
+code calls "broken". But `README.md:89` specifies **"38kHz module ×4"**, and standard 38 kHz
+demodulators (TSOP-class) are **active-low**: output goes LOW *when carrier is detected* —
+i.e. when the beam is **intact**. If those are TSOP parts, the polarity is **inverted**, and
+`checkBeamHealth` would push `BEAM:BLOCKED` to the app whenever the beams are healthy.
+
+Two further concerns with the same parts: their outputs are open-drain and wired-OR to LOW if
+*any* receiver sees carrier (which changes what a 4-beam parallel array actually reports), and
+TSOP AGC **suppresses a continuous carrier** after a few hundred ms — and this design emits a
+continuous 38 kHz carrier (`:297-305`).
+
+This cannot be resolved from source. **Action: scope D7 on the bench** with the beams intact
+and broken, and confirm the exact receiver part number. If they are TSOP-class, this needs a
+pulsed carrier (e.g. 600 µs bursts at ~10 Hz) rather than a continuous one, which is a
+meaningful firmware change — do this measurement **before** Phase 3, since the outcome could
+add work.
+
+---
+
+## 3. Verified clean — do not chase these
+
+These were checked and are correct. Listed so the remediation doesn't waste time on them:
+
+- **Camera framebuffers — no leak.** Every path returns the fb, including the `!fb` and
+  `fb->len == 0` branches (`:653/656`, `:667/673/696`, `:801/802`, `:805/809/829`).
+- **File handles — no leak.** All explicitly closed, *and* the early-return paths
+  (`cmdList:1056`, `cmdGet:1087`) are safe anyway: `fs::File` holds a
+  `shared_ptr<VFSFileImpl>` whose destructor calls `close()`.
+- **All `sprintf` buffers are correctly sized.** `getTimestamp` buf[20] needs 16; `getDatePath`
+  buf[24] needs 17; `recordEvent` buf[20] needs exactly 20; `frameNum[4]` needs 3; daily
+  `path[40]` needs 23; `logDailyPhoto` row[80] needs ~51. No overflow.
+- **The ISR is otherwise correct.** `IRAM_ATTR` present; `millis()` is IRAM-safe on ESP32;
+  `irTriggered`/`lastIRTime`/`irTransitionCount` are volatile and 32-bit (atomic); only the
+  ISR writes the counter. `hasDetected` (**F14**) is the sole gap.
+- **The BLE command pipeline design is sound.** The `onWrite` callback only enqueues; all
+  work happens in `loop()`; no BLE-stack or FS calls from callback context. Only the
+  allocation inside the lock (**F2**) is wrong. **`GETCANCEL` mid-transfer genuinely works**
+  — it's set directly from the callback task, not via the queue, which is a nice touch.
+- **Init ordering degrades safely.** Every SD/camera use is guarded by `sdOK`/`cameraOK`; a
+  failure degrades rather than crashes.
+- **`totalBytes()/sectorSize()` (`:409`) is not a bug** — `SD_MMC::numSectors()` is defined as
+  exactly that expression.
+- **Protocol parity is exact.** Every `slice()` offset in `protocol.ts` matches its firmware
+  prefix; `FILE:`/`FILE_START:` use `lastIndexOf(':')`, correctly handling paths containing
+  colons. `WIFI:SSID=` parsing matches the firmware's emission.
+- **`mem`/`sd` state populates correctly.** `cmdDiag` pushes `MEMORY:` + `SDINFO:` unprompted
+  after `DIAG`, so `refresh()` sending only STATUS+DIAG is sufficient.
+- **`currentDir` stays in sync.** `cmdList` sets it, so cwd-relative `GET:`/`DELETE:` match
+  the UI's displayed path.
+- **No navigation library is missing.** `App.tsx` switches tabs by conditional render. Every
+  import across all 9 mobile files resolves against `package.json`.
+- **No impossible-on-iOS WiFi flow.** The app instructs a manual join; nothing needs
+  `NEHotspotConfiguration`.
+
+---
+
+## 4. Remediation plan
+
+Ordered by dependency, not just severity. Each phase ends in a testable state.
+
+### Phase 0 — Establish a baseline *(30 min)*
+
+Nothing else should start until there's a rollback point.
+
+1. Commit the current tree as-is, unmodified: `v2.0-wip: BLE firmware + RN app (pre-audit)`.
+2. Commit `backup/SmartTrap_v1.9.ino` alongside it — the last known-good field firmware.
+3. Add `docs/SmartTrap_v2.0_Audit.md` (this file).
+4. Confirm `mobile/.gitignore` covers `node_modules/`, `ios/`, `android/`, `.expo/`.
+5. Branch: `fix/v2.0-audit`.
+
+### Phase 1 — Make the app functional *(half a day)*
+
+The "app is dead" trio. After this the happy path works end-to-end.
+
+| Fix | Where | Note |
+|-----|-------|------|
+| **F1** — add `WRITE_ENC` / `READ_ENC` | `SmartTrap.ino:898-904` | Triggers the passkey prompt. Decide the pre-bond `STATUS` question here. |
+| **M3** — `neverForLocation`, drop `ACCESS_FINE_LOCATION` | `mobile/app.json` | Requires a rebuild, not just a reload. |
+| **M2** — handle `case 'error'`, reject `dl`, add watchdog | `useTrap.tsx`, `TrapClient.ts` | Do this **with** F1 — it's what turns the next failure into a message instead of a spinner. |
+| **F7** — pin NimBLE 1.4.x + `#error` guard | `README.md`, `SmartTrap.ino` | Do first; otherwise the build fails before anything else can be tested. |
+| **M9** — add `expo-dev-client` | `mobile/package.json` | Needed to run the app at all. |
+
+**Exit test:** flash → app scans → finds `SmartTrap_001` on **both** an Android 13 device and
+an iPhone → pairs with passkey `123456` → Dashboard populates → **Files lists `/logs`** →
+download `detections.csv` → contents match the card. Then deliberately request a nonexistent
+file and confirm an *error message* appears rather than a hung spinner.
+
+### Phase 2 — Stop corrupting data *(1 day)*
+
+| Fix | Where |
+|-----|-------|
+| **F8** — make MSC exclusive; disarm IR; gate FS writes | `SmartTrap.ino:394-423` |
+| **F9** — delete `sdMutex`; document the single-task invariant | `:197`, `:516` |
+| **F2** — fixed `char` ring buffer; no heap in the critical section | `:927-948` |
+| **F3** — fix the chunk floor (**and consider base64**) | `:1095-1097` |
+| **F10** — `seek()`-based count recovery | `:526-544` |
+| **F13** — honor `offset`; `-1` on partial sector | `:388-399` |
+| **F12** — delete the per-sector root probe | `:384-386` |
+
+**Exit test:** mount over USB while forcing detections (break the beam repeatedly) → unmount
+→ `fsck`/Disk Utility reports a clean card → reboot → `detectionCount` matches the CSV's last
+`detection_num`. Separately: download a >100 KB file over BLE and byte-compare against the
+card. Then power-cycle 20× with a 7 MB `detections.csv` present and confirm BLE advertises
+within a couple of seconds each time.
+
+### Phase 3 — Field robustness *(half a day)*
+
+**Run the H1 bench check first** — if the receivers are TSOP-class, add pulsed-carrier work
+to this phase.
+
+| Fix | Where |
+|-----|-------|
+| **F5** — don't fake `rtcOK` on `SETTIME` | `:1153-1164` |
+| **F14** — `volatile bool hasDetected` | `:172` |
+| **F4** — queue depth 16 + `ERROR:Busy` | `:930-933` (folded into F2) |
+| **F11** — drop the mic (or enable it); stop reporting `mic=OK` | `:589-608`, `:1027` |
+| **M4** — `expo-sharing` + `UIFileSharingEnabled` | `FilesScreen.tsx`, `app.json` |
+| **M5** — mirror subdirectories on download | `FilesScreen.tsx:44` |
+| **M6**, **M7** — catch the rejections | `DashboardScreen.tsx`, `ScanScreen.tsx` |
+
+**Exit test:** pull the RTC and confirm `SETTIME` returns `ERROR:NoRTC` rather than
+poisoning every timestamp. Download two same-named frames from different event days and
+confirm both survive. Trigger a burst while browsing files and confirm the app gets
+`ERROR:Busy`, not silence.
+
+### Phase 4 — Power & polish *(half a day)*
+
+- **F15** — `RTC_DATA_ATTR` on the four sleep-crossing variables. **Do this before enabling
+  `ENABLE_SCHEDULED_SLEEP`**, which is currently `false` and disables the whole power story
+  the README advertises. Enabling sleep is itself a decision worth making explicitly.
+- **F18** — `SD_MMC.end()` in `prepareSleep()`.
+- **F16** — `pinMode` before `digitalWrite` in `irLedOff()`.
+- **F17** — daily-photo retry backoff.
+- **F6** — sanitize the HTTP `path` argument.
+- **M8** — check location services on Android ≤11.
+- **M11** — tappable WiFi URL; `WIFI:OFF` on unmount; **add a firmware-side AP idle timeout**
+  (e.g. drop the AP after 5 min with no HTTP request) as the backstop.
+- **D2/D3/D4** — reconcile the README's broken links; update protocol doc §2 (chunking) and
+  §3 (security) to match the shipped behaviour.
+
+**Exit test:** measure deep-sleep current and compare against the README's 14 µA claim. If it
+doesn't match, the power table is fiction and should be corrected rather than the measurement
+explained away.
+
+### Phase 5 — Verification before field deployment
+
+1. **48-hour soak** with BLE connected, periodic bursts, and the WiFi AP cycled — watch
+   `minHeap` in `DIAG` for a downward trend (BLE + WiFi + camera coexistence is the RAM
+   scenario this whole design is betting on, and it has never been proven).
+2. **Two-phone pairing test** — confirm bond persistence across app restart and device
+   power-cycle on both platforms.
+3. **Range test** at the actual deployment geometry.
+4. **Fresh-clone build** on a clean machine, following only the README, on both platforms —
+   this is what catches the D2/F7 class of problem.
+
+---
+
+## 5. Summary
+
+| Phase | Focus | Findings | Est. |
+|-------|-------|----------|------|
+| 0 | Baseline & branch | D1 | 30 min |
+| 1 | Make the app work | F1, F7, M2, M3, M9 | ½ day |
+| 2 | Stop data corruption | F2, F3, F8, F9, F10, F12, F13 | 1 day |
+| 3 | Field robustness | F4, F5, F11, F14, M4, M5, M6, M7 | ½ day |
+| 4 | Power & polish | F6, F15–F18, M8, M11, D2–D4 | ½ day |
+| 5 | Soak & verify | — | 2 days elapsed |
+
+**26 findings: 5 critical, 3 high, 9 medium, 7 low, 1 doc cluster, 1 bench item.**
+
+The design does not need rework. The contract is sound, the radio split is right, the app
+mirrors the protocol faithfully, and the BLE pipeline architecture is well thought through.
+What it needs is Phase 1 to make it run, Phase 2 to make it safe, and an honest soak test
+before anything goes on a pole.
+
+Two items deserve a decision rather than a patch: whether the **microphone** is in scope for
+v2.0 (**F11** — dropping it reclaims the RAM that BLE+WiFi coexistence needs), and whether
+**scheduled sleep** ships enabled (**F15** — it is `false` today, which quietly invalidates
+the README's entire battery-life table).

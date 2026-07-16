@@ -1,0 +1,53 @@
+{
+  "expo": {
+    "name": "SmartTrap",
+    "slug": "smarttrap-mobile",
+    "version": "2.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "scheme": "smarttrap",
+    "newArchEnabled": false,
+    "splash": {
+      "backgroundColor": "#0f1419"
+    },
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "net.insectnet.smarttrap",
+      "infoPlist": {
+        "NSBluetoothAlwaysUsageDescription": "SmartTrap uses Bluetooth to connect to your moth trap for status and data download.",
+        "NSBluetoothPeripheralUsageDescription": "SmartTrap uses Bluetooth to connect to your moth trap.",
+        "NSLocalNetworkUsageDescription": "SmartTrap connects to the trap's WiFi hotspot to download captured images.",
+        "UIBackgroundModes": ["bluetooth-central"]
+      }
+    },
+    "android": {
+      "package": "net.insectnet.smarttrap",
+      "permissions": [
+        "android.permission.BLUETOOTH_SCAN",
+        "android.permission.BLUETOOTH_CONNECT",
+        "android.permission.ACCESS_FINE_LOCATION",
+        "android.permission.ACCESS_NETWORK_STATE",
+        "android.permission.CHANGE_NETWORK_STATE",
+        "android.permission.ACCESS_WIFI_STATE",
+        "android.permission.CHANGE_WIFI_STATE"
+      ]
+    },
+    "plugins": [
+      [
+        "react-native-ble-plx",
+        {
+          "isBackgroundEnabled": true,
+          "modes": ["central"],
+          "bluetoothAlwaysPermission": "SmartTrap uses Bluetooth to connect to your moth trap."
+        }
+      ],
+      [
+        "expo-build-properties",
+        {
+          "android": { "minSdkVersion": 26 },
+          "ios": { "deploymentTarget": "13.4" }
+        }
+      ]
+    ]
+  }
+}

@@ -1,0 +1,232 @@
+/**
+ * TrapProvider / useTrap — app-wide connection state and the imperative API the
+ * screens call. Wraps a single TrapClient instance and folds notify messages
+ * into React state.
+ */
+import React, { createContext, useContext, useEffect, useMemo, useRef, useState, useCallback } from 'react';
+import { Device } from 'react-native-ble-plx';
+import { TrapClient, DownloadResult } from './TrapClient';
+import { Cmd, TrapStatus, TrapDiag, MemInfo, SdInfo, FileEntry, WifiInfo, DetectionEvent } from './protocol';
+
+export type ConnState = 'disconnected' | 'scanning' | 'connecting' | 'ready';
+
+interface TrapContextValue {
+  state: ConnState;
+  status: TrapStatus;
+  diag: TrapDiag;
+  mem: MemInfo;
+  sd: SdInfo;
+  detections: number;
+  beamBlocked: boolean;
+  lastEvent: DetectionEvent | null;
+  wifi: WifiInfo | null;
+  // directory browser
+  path: string;
+  entries: FileEntry[];
+  listing: boolean;
+  // discovery
+  found: Device[];
+  // actions
+  startScan: () => Promise<void>;
+  stopScan: () => void;
+  connect: (deviceId: string) => Promise<void>;
+  disconnect: () => Promise<void>;
+  refresh: () => Promise<void>;
+  list: (path?: string) => Promise<void>;
+  cd: (dir: string) => Promise<void>;
+  download: (name: string, onProgress?: (r: number, t: number) => void) => Promise<DownloadResult>;
+  cancelDownload: () => void;
+  del: (name: string) => Promise<void>;
+  reset: () => Promise<void>;
+  setTime: (date: Date) => Promise<void>;
+  wifiOn: () => Promise<void>;
+  wifiOff: () => Promise<void>;
+  usbMode: () => Promise<void>;
+  send: (raw: string) => Promise<void>;
+}
+
+const TrapContext = createContext<TrapContextValue | null>(null);
+
+function fmtTime(d: Date): string {
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+export function TrapProvider({ children }: { children: React.ReactNode }) {
+  const clientRef = useRef<TrapClient | null>(null);
+  if (!clientRef.current) clientRef.current = new TrapClient();
+  const client = clientRef.current;
+
+  const [state, setState] = useState<ConnState>('disconnected');
+  const [status, setStatus] = useState<TrapStatus>({});
+  const [diag, setDiag] = useState<TrapDiag>({});
+  const [mem, setMem] = useState<MemInfo>({});
+  const [sd, setSd] = useState<SdInfo>({});
+  const [detections, setDetections] = useState(0);
+  const [beamBlocked, setBeamBlocked] = useState(false);
+  const [lastEvent, setLastEvent] = useState<DetectionEvent | null>(null);
+  const [wifi, setWifi] = useState<WifiInfo | null>(null);
+  const [path, setPath] = useState('/');
+  const [entries, setEntries] = useState<FileEntry[]>([]);
+  const [listing, setListing] = useState(false);
+  const [found, setFound] = useState<Device[]>([]);
+
+  // Fold notify messages into state.
+  useEffect(() => {
+    const off = client.onMessage((msg) => {
+      switch (msg.kind) {
+        case 'status':
+          setStatus(msg.status);
+          if (msg.status.detections != null) setDetections(msg.status.detections);
+          break;
+        case 'diag':
+          setDiag(msg.diag);
+          if (msg.diag.ir) setBeamBlocked(msg.diag.ir === 'BLOCKED');
+          break;
+        case 'memory':
+          setMem(msg.mem);
+          break;
+        case 'sdinfo':
+          setSd(msg.sd);
+          break;
+        case 'detections':
+          setDetections(msg.count);
+          break;
+        case 'event':
+          setDetections(msg.event.detections);
+          setLastEvent(msg.event);
+          break;
+        case 'beam':
+          setBeamBlocked(msg.blocked);
+          break;
+        case 'path':
+          setPath(msg.path);
+          setEntries([]);
+          break;
+        case 'entry':
+          setEntries((prev) => [...prev, msg.entry]);
+          break;
+        case 'listEnd':
+          setListing(false);
+          break;
+        case 'wifi':
+          setWifi(msg.wifi);
+          break;
+        case 'wifiDown':
+          setWifi(null);
+          break;
+      }
+    });
+    return off;
+  }, [client]);
+
+  useEffect(() => () => client.destroy(), [client]);
+
+  const startScan = useCallback(async () => {
+    setFound([]);
+    setState('scanning');
+    const ok = await client.waitUntilPoweredOn();
+    if (!ok) {
+      setState('disconnected');
+      throw new Error('Bluetooth is off');
+    }
+    const seen = new Set<string>();
+    client.startScan((device) => {
+      if (seen.has(device.id)) return;
+      seen.add(device.id);
+      setFound((prev) => [...prev, device]);
+    });
+  }, [client]);
+
+  const stopScan = useCallback(() => {
+    client.stopScan();
+    setState((s) => (s === 'scanning' ? 'disconnected' : s));
+  }, [client]);
+
+  const refresh = useCallback(async () => {
+    await client.send(Cmd.status());
+    await client.send(Cmd.diag());
+  }, [client]);
+
+  const connect = useCallback(
+    async (deviceId: string) => {
+      setState('connecting');
+      try {
+        await client.connect(deviceId, () => {
+          setState('disconnected');
+          setStatus({});
+          setDiag({});
+          setWifi(null);
+        });
+        setState('ready');
+        await refresh();
+      } catch (e) {
+        setState('disconnected');
+        throw e;
+      }
+    },
+    [client, refresh],
+  );
+
+  const disconnect = useCallback(async () => {
+    await client.disconnect();
+    setState('disconnected');
+  }, [client]);
+
+  const list = useCallback(
+    async (p?: string) => {
+      setListing(true);
+      setEntries([]);
+      await client.send(Cmd.list(p));
+    },
+    [client],
+  );
+
+  const cd = useCallback(
+    async (dir: string) => {
+      setListing(true);
+      setEntries([]);
+      await client.send(Cmd.cd(dir));
+    },
+    [client],
+  );
+
+  const download = useCallback(
+    (name: string, onProgress?: (r: number, t: number) => void) => client.downloadFile(Cmd.get(name), onProgress),
+    [client],
+  );
+
+  const cancelDownload = useCallback(() => client.cancelDownload(), [client]);
+  const del = useCallback((name: string) => client.send(Cmd.del(name)), [client]);
+  const reset = useCallback(() => client.send(Cmd.reset()), [client]);
+  const setTime = useCallback((date: Date) => client.send(Cmd.setTime(fmtTime(date))), [client]);
+  const wifiOn = useCallback(() => client.send(Cmd.wifiOn()), [client]);
+  const wifiOff = useCallback(() => client.send(Cmd.wifiOff()), [client]);
+  const usbMode = useCallback(() => client.send(Cmd.usb()), [client]);
+  const send = useCallback((raw: string) => client.send(raw), [client]);
+
+  const value = useMemo<TrapContextValue>(
+    () => ({
+      state, status, diag, mem, sd, detections, beamBlocked, lastEvent, wifi,
+      path, entries, listing, found,
+      startScan, stopScan, connect, disconnect, refresh,
+      list, cd, download, cancelDownload, del, reset, setTime,
+      wifiOn, wifiOff, usbMode, send,
+    }),
+    [
+      state, status, diag, mem, sd, detections, beamBlocked, lastEvent, wifi,
+      path, entries, listing, found,
+      startScan, stopScan, connect, disconnect, refresh,
+      list, cd, download, cancelDownload, del, reset, setTime,
+      wifiOn, wifiOff, usbMode, send,
+    ],
+  );
+
+  return <TrapContext.Provider value={value}>{children}</TrapContext.Provider>;
+}
+
+export function useTrap(): TrapContextValue {
+  const ctx = useContext(TrapContext);
+  if (!ctx) throw new Error('useTrap must be used inside <TrapProvider>');
+  return ctx;
+}
