@@ -24,11 +24,35 @@ answer, and choosing NimBLE over Bluedroid is what makes BLE fit in RAM alongsid
 camera framebuffers. That was the stated reason BLE was cut in v1.5; v2.0 addresses it
 head-on.
 
+> ## ⚠️ Correction — 2026-07-16, from hardware
+>
+> **The firmware does not run.** Everything below this box was written from static review;
+> nobody had flashed it. On a XIAO ESP32S3 Sense with ESP32 core 3.3.10 it **boot-loops
+> every ~3 seconds**, crashing inside `NimBLEDevice::init()` before `setup()` ever
+> completes. NimBLE-Arduino 1.4.x — which `README.md` mandates and which **F7** proposed to
+> *pin harder* — crashes on init with ESP32 core ≥ 3.3.7. NimBLE fixed it in 2.3.8; 1.4.x
+> never got the fix. See **F20**, which supersedes F7.
+>
+> This does not invalidate the architectural verdict below — measured heap actually
+> **vindicates** it (215 KB internal free before BLE init; the NimBLE-vs-Bluedroid call was
+> right). But every severity ranking here is relative to a device that boots, and this one
+> doesn't. **F20 precedes everything.**
+>
+> The lesson worth keeping: a review that never runs the code can be precise, internally
+> consistent, and wrong about the thing that matters most. F7 was rated LOW.
+
+This is a genuinely complete v2.0 in *design*. The button and LCD are gone, the wire
+contract is written down, and the app implements it faithfully — every command name,
+`PREFIX:key=val` shape, and parser offset in `mobile/src/ble/protocol.ts` matches what the
+firmware emits. That cross-side consistency is the part teams usually get wrong, and it is
+right here.
+
 **But the app does not currently work past the Dashboard, and the firmware has two
-data-corruption paths.** Five findings are release-blocking:
+data-corruption paths.** Release-blocking findings:
 
 | # | Finding | Effect |
 |---|---------|--------|
+| **F20** | **NimBLE 1.4.x boot-loops on ESP32 core ≥ 3.3.7** | **The device never finishes booting. Nothing else below is reachable.** *(hardware-verified)* |
 | **F1 / M1** | BLE pairing is never triggered | Every authenticated command fails. Files + Settings are dead. |
 | **M3** | Android 12+ scan returns zero devices | The app cannot find the trap at all on modern Android. |
 | **M2** | `ERROR:` responses are dropped by the app | First error wedges the UI until app restart. Cancel does nothing. |
@@ -36,8 +60,10 @@ data-corruption paths.** Five findings are release-blocking:
 | **F2** | Heap allocation inside a critical section | Intermittent field hang with no diagnostic. |
 
 The good news: F1 is a few characters of NimBLE flags, and F1/M1 are the same bug seen
-from two sides. The estimated total remediation is **2–3 focused days**, most of it in
-Phases 1 and 2 below.
+from two sides. ~~The estimated total remediation is **2–3 focused days**~~ — **that
+estimate predates F20 and is no longer credible.** If F20 is resolved by porting to NimBLE
+2.x (the only forward-looking option), the port overlaps F1's fix and should be done with
+it; budget for it explicitly rather than assuming F1 is "a few characters".
 
 ---
 
@@ -47,6 +73,78 @@ Severity: **CRITICAL** = blocks release or corrupts data · **HIGH** = fails in 
 use · **MEDIUM** = fails under specific conditions · **LOW** = latent / quality.
 
 ### 2.1 Firmware — BLE & connectivity
+
+---
+
+#### F20 · CRITICAL · The firmware boot-loops on contact — NimBLE 1.4.x is broken on ESP32 core ≥ 3.3.7
+`SmartTrap.ino:67` (the `#include`), `README.md:145` · *found 2026-07-16 by flashing real
+hardware; **this supersedes F7, whose fix was backwards***
+
+**The device does not run. At all.** Not "the app can't get past the Dashboard" — the
+firmware never finishes `setup()`. It boot-loops forever, roughly every 3 seconds:
+
+```
+[RTC] Initializing... OK  2026-07-16 18:12:01
+[SD] Initializing... OK (15185 MB)          ← every subsystem comes up fine
+[CAM] Initializing (OV3660)... OK (PID: 0x3660)
+[MIC] Initializing... OK
+btdm: bss start 0x3fcef180, len 36          ← BLE controller starts
+assert failed: block_locate_free tlsf_control_functions.h:618 (block_size(block) >= *size)
+Rebooting...                                 ← ...and again, forever
+```
+
+Decoded backtrace:
+`setup():456 → initBLE():912 → NimBLEDevice::init() → esp_bt_controller_init() →
+btdm_controller_init() → r_llm_env_init() → malloc_internal_wrapper` → TLSF assert.
+
+**Root cause — a library/core incompatibility, not our code.** NimBLE-Arduino's own
+changelog for **2.3.8** (2026-03-02) lists: *"Fixed: Crash on init with esp32 devices with
+Arduino core 3.3.7 and later."* The installed core is **3.3.10**. NimBLE **1.4.x never
+received that fix and is end-of-life** — but 1.4.x is exactly what `README.md:145` mandates
+and what F7 proposed to *pin*.
+
+**Verified on hardware, both directions** (XIAO ESP32S3 Sense, core 3.3.10). A sketch
+containing nothing but `NimBLEDevice::init()` — no camera, SD, mic, or RTC:
+
+| NimBLE version | Result |
+|---|---|
+| 1.4.3 (what the README mandates) | boot-loops in `esp_bt_controller_init` |
+| 2.5.0 | `init()` returns, device stays alive |
+
+That isolation matters: it removes SmartTrap's code from the equation entirely. Nothing in
+this firmware causes the crash.
+
+**It is not RAM.** The obvious suspicion — BLE + camera don't fit, the very reason BLE was
+cut in v1.5 — is wrong, and the numbers **vindicate the v2.0 architecture**. Measured on
+hardware immediately before `initBLE()`, with camera and mic already up:
+
+```
+[HEAP] BEFORE BLE init  internal_free=214952  largest_internal_block=163828  psram_free=8230768
+```
+
+215 KB of internal RAM free against a BT controller that needs ~40–60 KB. The NimBLE
+decision was sound; camera framebuffers correctly land in PSRAM (`fb_location =
+CAMERA_FB_IN_PSRAM`, `:591`). **The architecture is fine. The version pin is fatal.**
+This also disposes of the theory that F11's dead microphone starves BLE — the mic costs
+4 KB (`214952` before vs `219040` after camera), which is irrelevant here.
+
+**There are exactly two working configurations:**
+
+| Option | Cost | Notes |
+|---|---|---|
+| **(a)** ESP32 core **< 3.3.7** + NimBLE 1.4.x | Downgrade the core; no code changes | Pins the whole project to an EOL BLE library and an aging core. A dead end, but unblocks a bench demo *today*. |
+| **(b)** ESP32 core ≥ 3.3.7 + NimBLE **≥ 2.3.8** | Port the BLE code to the 2.x API | The real fix. `onWrite`/`onRead` callbacks take `NimBLEConnInfo&`, `ble_gap_conn_desc` is replaced, advertising and security APIs moved. Touches every site F1 touches — **do F1 and F20(b) as one job**, not twice. |
+
+**Applied now:** a compile-time guard (`:71-95`) that catches precisely the broken
+combination — core ≥ 3.3.7 with NimBLE 1.4.x — and fails the build with an actionable
+message. Verified to fire on 1.4.3 + core 3.3.10 and to stay silent otherwise. A boot loop
+in a maize field is the worst way to learn this; a compile error is the cheapest.
+**The build now fails by design until (a) or (b) is chosen.** That is the honest state: the
+previous "it compiles" was only ever true because nothing had been flashed.
+
+**This resequences the whole plan.** Phases 1–3 assume a device that boots. It doesn't.
+F20 comes before everything — F1, M1, M2, M3 and the Phase 1 exit test are all unreachable
+until BLE initializes. See Phase 0.5.
 
 ---
 
@@ -283,6 +381,24 @@ contributor following the README gets compile errors.
 #error "SmartTrap v2.0 requires NimBLE-Arduino 1.4.x. Uninstall 2.x via Library Manager."
 #endif
 ```
+
+> **⚠️ SUPERSEDED BY F20 — do not apply the above.** *(2026-07-16, from hardware.)* This
+> finding is wrong in both its direction and its mechanism, and acting on it makes things
+> worse:
+>
+> 1. **The direction is backwards.** Pinning to 1.4.x doesn't fix a build inconvenience — it
+>    guarantees a **boot loop** on ESP32 core ≥ 3.3.7 (see **F20**). 2.x isn't the hazard to
+>    guard against; on a modern core it is the *only* version that runs. The severity was
+>    also wrong: LOW, for what is actually the difference between a working device and a
+>    brick.
+> 2. **The guard is a no-op.** `NIMBLE_VERSION_MAJOR` is **defined by no released version of
+>    NimBLE-Arduino** — verified by probing 1.4.3 and 2.5.0 directly. The `#if` never fires,
+>    so even on its own terms this code protects nothing. The real macro is
+>    `NIMBLE_CPP_VERSION_MAJOR`, from `NimBLECppVersion.h`, which only 2.x ships.
+>
+> F7's *observation* still holds and is worth keeping: the 1.4.x and 2.x callback signatures
+> genuinely differ, so the port in F20(b) is real work. It is the prescription that was
+> inverted. See F20 for the guard that was actually applied and verified.
 
 ---
 
@@ -752,6 +868,60 @@ away.
 
 ---
 
+#### F21 · HIGH · The README's build settings cannot produce a working build
+`README.md:134-138` · *found 2026-07-16 by building it*
+
+The setup instructions list Board / USB CDC / PSRAM but **never specify a partition
+scheme**, so the board default applies — and the firmware doesn't fit. Following the README
+verbatim:
+
+```
+Sketch uses 1401554 bytes (106%) of program storage space. Maximum is 1310720 bytes.
+Error during build: text section exceeds available space in board
+```
+
+Measured across schemes (ESP32S3, PSRAM=opi, CDCOnBoot=cdc):
+
+| Partition scheme | Result |
+|---|---|
+| board default (what the README implies) | **106% — build fails** |
+| `min_spiffs` (1.9 MB APP) | 71% — fits |
+| `huge_app` (3 MB APP, no OTA/FS) | 44% — fits, most headroom |
+| `max_app_8MB` (XIAO 8 MB target) | 16% — fits |
+
+**Fix:** specify the partition scheme in the README. `huge_app` is the natural pick — the
+firmware never touches SPIFFS/LittleFS/FFat (verified: storage is `SD_MMC` only), so a
+SPIFFS partition is dead weight, and there is no OTA code to need a second app slot.
+
+Worth noting the README also says "Board: `ESP32S3 Dev Module`" while the hardware is a
+XIAO ESP32S3 Sense; `esp32:esp32:XIAO_ESP32S3` is the honest target. Both build and both
+boot-loop identically (**F20**), so this is a tidiness issue, not the cause — but the Dev
+Module target is why the partition default bites.
+
+---
+
+#### F22 · MEDIUM · Arduino cannot open this sketch from a fresh checkout
+repo root · *found 2026-07-16*
+
+Arduino requires the sketch folder to share the `.ino`'s name. This repo is
+`SmartTrap_eai6/` containing `SmartTrap.ino`, so opening it prompts to move the file into a
+new `SmartTrap/` folder — i.e. the IDE offers to restructure the user's git checkout.
+`arduino-cli` refuses outright:
+
+```
+Can't open sketch: main file missing from sketch: .../SmartTrap_eai6/SmartTrap_eai6.ino
+```
+
+Upstream doesn't have this problem (`SmartTrap/` + `SmartTrap.ino` match) — it arrived with
+the fork's directory name, and is a symptom of the same partial copy as **D2**.
+
+**Fix options:** (a) move the firmware into a `SmartTrap/` subfolder — matches upstream's
+layout, and `SetRTC/` already sets that precedent; (b) rename the checkout directory; or
+(c) document the build via `arduino-cli` with an explicit sketch path. (a) is cleanest and
+survives cloning under any directory name.
+
+---
+
 ### 2.4 Documentation & repository
 
 - **D1 · The repository has no commits.** `git init` has been run; everything is untracked.
@@ -891,9 +1061,28 @@ Nothing else should start until there's a rollback point.
    exit test in Phase 3 — restore it now so the bench check isn't blocked later.
 6. Branch: `fix/v2.0-audit`.
 
+### Phase 0.5 — Make the device boot *(NEW — blocks everything)*
+
+*Added 2026-07-16 after flashing hardware. Phases 1–3 below assume a device that boots;
+it does not. Nothing downstream is testable until this is done — the Phase 1 exit test
+("app scans → finds SmartTrap_001") cannot pass while the trap reboots every 3 seconds.*
+
+| Fix | Where | Note |
+|-----|-------|------|
+| **F20** — resolve the NimBLE/core incompatibility | `SmartTrap.ino:67`, `README.md:145` | **Decide (a) or (b) first** — see the finding. (b) = port to NimBLE 2.x, and should be merged with **F1**'s fix since both rewrite the same callbacks. |
+| **F21** — README build settings don't produce a working build | `README.md:134-138` | The partition scheme is unspecified, so the board default is used and the link fails at **106%** of app space. One line. |
+| **F22** — sketch folder name ≠ sketch name | repo root | Arduino cannot open the sketch from a checkout without relocating the file. |
+| ~~**F7**~~ | — | **Do not apply.** Superseded by F20; its guard is a no-op and its direction is backwards. |
+
+**Exit test:** flash, open the serial monitor, and watch it *keep running* — banner, `[RTC]`,
+`[SD]`, `[CAM]`, `[MIC]`, then BLE advertising, with no `assert failed` and no `Rebooting...`.
+Confirm `SmartTrap_001` is visible from a phone's BLE scanner. That is the real Phase 1
+precondition. Until it holds, every finding below is theory.
+
 ### Phase 1 — Make the app functional *(half a day)*
 
 The "app is dead" trio. After this the happy path works end-to-end.
+**Blocked on Phase 0.5** — none of this is reachable while the device boot-loops.
 
 | Fix | Where | Note |
 |-----|-------|------|

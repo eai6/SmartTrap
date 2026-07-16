@@ -132,17 +132,43 @@ D8-D10      → RESERVED (SD Card - do not use)
    - Search "esp32" and install (version 2.0.8 or higher)
 
 3. **Select Board Settings**
-   - Board: `ESP32S3 Dev Module`
+   - Board: `XIAO_ESP32S3` (or `ESP32S3 Dev Module` — the hardware is a XIAO ESP32S3 Sense)
    - USB CDC On Boot: `Enabled` ⚠️ Required for Serial output
    - PSRAM: `OPI PSRAM`
+   - **Partition Scheme: `Huge APP (3MB No OTA/1MB SPIFFS)`** ⚠️ Required — see below
    - Port: Select your device port
+
+> ⚠️ **The partition scheme is not optional.** The firmware is ~1.4 MB; the default
+> scheme allows 1.31 MB, so the build fails at **106%** with *"text section exceeds
+> available space in board"*. `Huge APP` fits at 44%. (`Minimal SPIFFS` also works, at
+> 71%.) Nothing here uses SPIFFS — all storage is the SD card — so the SPIFFS partition
+> is dead weight. On the `XIAO_ESP32S3` target, choose `Maximum APP (7.9MB)`.
 
 ### Required Libraries
 
 Install via `Sketch → Include Library → Manage Libraries`:
 
 - `RTClib` - DS3231 real-time clock
-- `NimBLE-Arduino` (by h2zero, v1.4.x) - low-RAM BLE stack
+- `NimBLE-Arduino` (by h2zero) - low-RAM BLE stack — **version matters, see below**
+
+> 🛑 **NimBLE version vs. ESP32 core version — read this before flashing.**
+>
+> **NimBLE-Arduino 1.4.x crashes on init with ESP32 core ≥ 3.3.7.** The device
+> boot-loops every ~3 seconds inside `NimBLEDevice::init()`, before `setup()` finishes —
+> no BLE, no detection, nothing. It is not a RAM problem and not a wiring problem; NimBLE
+> fixed it in **2.3.8** and 1.4.x (end-of-life) never got the fix. Verified on hardware.
+>
+> The firmware's BLE code is currently written against the **1.4.x** API, so pick one:
+>
+> | | ESP32 core | NimBLE | Code changes |
+> |---|---|---|---|
+> | **(a)** | **< 3.3.7** (e.g. 3.2.x) | 1.4.3 | none — works as-is |
+> | **(b)** | ≥ 3.3.7 (e.g. 3.3.10) | ≥ 2.3.8 | **BLE code must be ported to the 2.x API** |
+>
+> Option (a) is the quickest path to a working bench unit; (b) is the maintainable one.
+> The firmware has a compile-time guard that refuses the broken combination rather than
+> letting you discover it as a boot loop in the field. See `docs/SmartTrap_v2.0_Audit.md`
+> **F20**.
 
 > WiFi and `WebServer` ship with the ESP32 core — no extra install. Do **not**
 > also enable the classic Bluedroid BLE; NimBLE replaces it.

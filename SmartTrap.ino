@@ -65,6 +65,35 @@
 
 // BLE (NimBLE) + WiFi
 #include <NimBLEDevice.h>
+
+// ── NimBLE / core compatibility ───────────────────────────────────────────────
+// The BLE code below is written against the NimBLE-Arduino 1.4.x API. That is a
+// PROBLEM on modern cores, not a preference:
+//
+//   NimBLE-Arduino 1.4.x CRASHES INSIDE NimBLEDevice::init() on ESP32 Arduino
+//   core >= 3.3.7. The device boot-loops in esp_bt_controller_init before
+//   setup() ever finishes — no BLE, no detection, nothing. NimBLE fixed it in
+//   2.3.8 ("Crash on init with esp32 devices with Arduino core 3.3.7 and
+//   later"); 1.4.x never got the fix and is end-of-life.
+//
+// Verified on hardware (XIAO ESP32S3 Sense, core 3.3.10): a sketch containing
+// nothing but NimBLEDevice::init() boot-loops on 1.4.3 and runs clean on 2.5.0.
+//
+// So there are exactly two working configurations:
+//   (a) core < 3.3.7  +  NimBLE 1.4.x   — what this code currently compiles for
+//   (b) core >= 3.3.7 +  NimBLE >= 2.3.8 — needs the BLE code ported to the 2.x API
+//
+// This guard catches the broken third combination at compile time instead of
+// letting it fail as an unexplained boot loop in the field. NIMBLE_CPP_VERSION_MAJOR
+// comes from NimBLECppVersion.h, which only 2.x ships and only 2.x includes from
+// NimBLEDevice.h — so "not defined" means 1.4.x. (Do NOT guard on
+// NIMBLE_VERSION_MAJOR: no released version defines it, so it never fires.)
+#if defined(ESP_ARDUINO_VERSION) && ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 3, 7)
+#  if !defined(NIMBLE_CPP_VERSION_MAJOR)
+#    error "NimBLE-Arduino 1.4.x crashes on init with ESP32 core >= 3.3.7 (fixed in NimBLE 2.3.8) — this WILL boot-loop. Either downgrade the ESP32 core below 3.3.7, or upgrade NimBLE to >= 2.3.8 and port the BLE code to the 2.x API. See docs/SmartTrap_v2.0_Audit.md F20."
+#  endif
+#endif
+
 #include <WiFi.h>
 #include <WebServer.h>
 
