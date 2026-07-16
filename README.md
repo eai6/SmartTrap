@@ -169,6 +169,31 @@ Install via `Sketch → Include Library → Manage Libraries`:
 > WiFi and `WebServer` ship with the ESP32 core — no extra install. Do **not**
 > also enable the classic Bluedroid BLE; NimBLE replaces it.
 
+- `LiquidCrystal_I2C` — **only if `DEBUG_LCD` is 1** (see below). Not needed for field builds.
+
+### Debug LCD (bench aid — `DEBUG_LCD`)
+
+v2.0 removed the LCD from the product: the phone is the interface. But on a bench
+there is often no phone paired and no serial monitor attached, and the trap is then
+completely opaque — you cannot tell "booted and advertising" from "boot-looping"
+without a laptop. `DEBUG_LCD 1` (top of `SmartTrap_eai6.ino`) drives the 16×2 the
+hardware still carries:
+
+```
+07/16 18:50:26      <- clock, or "NO CLOCK-SETTIME" when the RTC is untrusted (F19)
+D:51   OK   adv     <- detections / beam (OK|BLK) / BLE (adv|CONN|PAIR)
+```
+
+During boot it names each step as it happens, so if the trap dies mid-init the last
+line on the display tells you which step killed it — exactly the failure that took a
+laptop and a decoded backtrace to find in **F20**.
+
+Costs ~3.3 KB flash and 16 bytes RAM; the display is probed at `0x27`/`0x3F` and every
+call no-ops if it isn't found, so an unplugged LCD changes nothing.
+
+> **Set `DEBUG_LCD 0` for field deployments.** It is not part of the v2.0 product, and
+> the power figures in the table below assume no backlight.
+
 ---
 
 ## Installation

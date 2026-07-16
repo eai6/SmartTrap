@@ -62,6 +62,9 @@
 #include "USBMSC.h"
 #include <Wire.h>
 #include <RTClib.h>
+// NOTE: the debug-LCD include lives with the DEBUG_LCD #define further down, not
+// here — it has to come *after* the define or the #if evaluates 0 and silently
+// skips the include.
 
 // BLE (NimBLE) + WiFi
 #include <NimBLEDevice.h>
@@ -100,9 +103,24 @@
 #define IR_LED_PIN_2        1   // D0 — LEDs #3+#4 (38kHz PWM)
 #define IR_RECEIVER_PIN    44   // D7 — All 4 receivers (parallel)
 
-// ── I2C Bus (RTC only — LCD removed) ─────────────────────────────────────────
-#define I2C_SDA             5   // D4 — RTC
-#define I2C_SCL             6   // D5 — RTC
+// ── I2C Bus (RTC, + optional debug LCD) ──────────────────────────────────────
+#define I2C_SDA             5   // D4 — RTC (+ LCD if DEBUG_LCD)
+#define I2C_SCL             6   // D5 — RTC (+ LCD if DEBUG_LCD)
+
+// ── Debug LCD (v2.0 removed the LCD from the product; this is a BENCH AID) ───
+// v2.0's interface is the phone. But during bench work there is often no phone
+// paired and no serial monitor attached, and the trap is then completely opaque:
+// no way to tell "booted and advertising" from "boot-looping" without a laptop.
+// This puts that on the 16x2 the hardware still carries.
+//
+// Set DEBUG_LCD 0 for field builds — it is not part of the v2.0 product, and the
+// power table in README.md assumes no backlight.
+#define DEBUG_LCD           1
+#define DEBUG_LCD_ADDR      0x27   // PCF8574 backpack; probed at boot, 0x3F also tried
+
+#if DEBUG_LCD
+#include <LiquidCrystal_I2C.h>     // must follow the #define above, not sit with the other includes
+#endif
 
 // ── SD Card (internal, via Sense Board B2B) ──────────────────────────────────
 #define SD_MMC_CLK          7
@@ -185,6 +203,11 @@
 RTC_DS3231 rtc;
 i2s_chan_handle_t mic_handle = NULL;
 
+#if DEBUG_LCD
+LiquidCrystal_I2C lcd(DEBUG_LCD_ADDR, 16, 2);
+bool lcdOK = false;
+#endif
+
 // ============================================================================
 // STATE VARIABLES
 // ============================================================================
@@ -252,6 +275,76 @@ String currentDir = "/";
 // ── WiFi state ───────────────────────────────────────────────────────────────
 WebServer httpServer(80);
 bool wifiUp = false;
+
+// ============================================================================
+// DEBUG LCD — bench visibility (see DEBUG_LCD at the top)
+// ============================================================================
+// Deliberately dumb: no state machine, no scheduler, no refresh logic beyond a
+// 1 Hz tick from loop(). Three calls:
+//   dbgLcdInit()          probe + init; safe to call with no LCD attached
+//   dbgLcd(l1, l2)        overwrite both lines (boot/one-shot messages)
+//   dbgLcdStatus()        the standing status screen
+// Every entry point no-ops when the display isn't found, so a trap with the LCD
+// unplugged behaves exactly as it does now. Compiled out entirely at DEBUG_LCD 0.
+
+#if DEBUG_LCD
+void dbgLcdInit() {
+    // Probe both common backpack addresses rather than trusting the #define —
+    // these modules ship as either 0x27 or 0x3F, and writing to an address that
+    // isn't there just silently does nothing, which is worse than looking.
+    for (uint8_t addr : {(uint8_t)DEBUG_LCD_ADDR, (uint8_t)0x3F}) {
+        Wire.beginTransmission(addr);
+        if (Wire.endTransmission() == 0) {
+            lcd = LiquidCrystal_I2C(addr, 16, 2);
+            lcd.init();
+            lcd.backlight();
+            lcdOK = true;
+            Serial.printf("[LCD] debug display OK at 0x%02X\n", addr);
+            return;
+        }
+    }
+    Serial.println("[LCD] no display found — debug LCD disabled (harmless)");
+}
+
+void dbgLcd(const String& l1, const String& l2) {
+    if (!lcdOK) return;
+    lcd.clear();
+    lcd.setCursor(0, 0); lcd.print(l1.substring(0, 16));
+    lcd.setCursor(0, 1); lcd.print(l2.substring(0, 16));
+}
+
+// Standing status screen.
+//   line 1: clock, or why we haven't got one
+//   line 2: detections / beam / BLE — what you actually want when you glance at it
+void dbgLcdStatus() {
+    if (!lcdOK) return;
+    char l1[20], l2[20];
+
+    if (rtcOK) {
+        DateTime n = rtc.now();
+        snprintf(l1, sizeof(l1), "%02d/%02d %02d:%02d:%02d   ",
+                 n.month(), n.day(), n.hour(), n.minute(), n.second());
+    } else {
+        // F19: !rtcOK means the time is untrustworthy — not necessarily that the
+        // chip is missing. Say that, rather than showing a confident 2000-01-01.
+        snprintf(l1, sizeof(l1), "NO CLOCK-SETTIME");
+    }
+
+    snprintf(l2, sizeof(l2), "D:%-4lu %s %-4s",
+             detectionCount,
+             beamBlockedWarning ? "BLK" : "OK ",
+             bleConnected ? (bleEncrypted ? "PAIR" : "CONN") : "adv");
+
+    // Overwrite in place instead of clear() — clear() makes the display visibly
+    // flicker at 1 Hz and costs an extra I2C round trip on a bus shared with the RTC.
+    lcd.setCursor(0, 0); lcd.print(l1);
+    lcd.setCursor(0, 1); lcd.print(l2);
+}
+#else
+inline void dbgLcdInit() {}
+inline void dbgLcd(const String&, const String&) {}
+inline void dbgLcdStatus() {}
+#endif
 
 // ============================================================================
 // FORWARD DECLARATIONS
@@ -522,6 +615,12 @@ void setup() {
 void initComponents() {
     Wire.begin(I2C_SDA, I2C_SCL);
 
+    // LCD first, so it can narrate the rest of the boot. If the trap dies during
+    // init (as it did for every build before the NimBLE 2.x port — see audit F20),
+    // the last line left on the display names the step that killed it.
+    dbgLcdInit();
+    dbgLcd("SmartTrap v2.0", "booting...");
+
     // ── RTC init ─────────────────────────────────────────────────────────────
     // v2.0: the RTC can be set from the phone app (SETTIME). On boot we only
     // read it; if the clock looks invalid we keep running, but rtcOK stays false
@@ -552,10 +651,15 @@ void initComponents() {
         Serial.println("FAIL — DS3231 not responding (SDA=5 SCL=6)");
     }
 
+    dbgLcd("Booting...", rtcOK ? "RTC ok" : "RTC INVALID");
     initSDCard();
+    dbgLcd("Booting...", sdOK ? "SD ok" : "SD FAIL");
     restoreDetectionCount();
+    dbgLcd("Booting...", "camera...");
     initCamera();
+    dbgLcd("Booting...", cameraOK ? "camera ok" : "camera FAIL");
     initMicrophone();
+    dbgLcd("Booting...", "BLE init...");   // the step that used to never return
 }
 
 void initSDCard() {
@@ -1490,6 +1594,14 @@ void loop() {
     // BLE command pipeline + WiFi HTTP server.
     processBLECommands();
     if (wifiUp) httpServer.handleClient();
+
+    // Debug LCD tick. 1 Hz is enough to read and keeps the shared I2C bus quiet;
+    // no-op when DEBUG_LCD is 0 or no display is attached.
+    static unsigned long lastLcd = 0;
+    if (millis() - lastLcd >= 1000) {
+        lastLcd = millis();
+        dbgLcdStatus();
+    }
 
     static unsigned long lastHeartbeat = 0;
     if (millis() - lastHeartbeat > 30000) {
