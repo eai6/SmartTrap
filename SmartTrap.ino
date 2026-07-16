@@ -494,19 +494,33 @@ void initComponents() {
 
     // ── RTC init ─────────────────────────────────────────────────────────────
     // v2.0: the RTC can be set from the phone app (SETTIME). On boot we only
-    // read it; if the clock looks invalid we warn but keep running so field
-    // timestamps aren't silently trusted until the user syncs from the app.
+    // read it; if the clock looks invalid we keep running, but rtcOK stays false
+    // so field timestamps aren't silently trusted until the user syncs.
+    //
+    // rtcOK means "the time is trustworthy" — NOT merely "the chip answered".
+    // A dead coin cell leaves the DS3231 responding perfectly while reading
+    // 2000-01-01, and treating that as OK filed every detection under a
+    // fictional date while DIAG cheerfully reported rtc=OK, so nothing ever
+    // told the operator to sync. The fallbacks downstream already handle
+    // !rtcOK honestly: /events/unknown + millis() timestamps, "unknown" in
+    // STATUS, no daily photo, and no sleeping on a schedule we can't read.
+    // SETTIME clears the oscillator-stop flag, so syncing from the app is what
+    // makes this true again — see cmdSetTime.
     Serial.print("[RTC] Initializing... ");
     if (rtc.begin()) {
-        rtcOK = true;
         DateTime now = rtc.now();
-        Serial.printf("OK  %04d-%02d-%02d %02d:%02d:%02d\n",
+        rtcOK = !rtc.lostPower() && now.year() >= 2024;
+        Serial.printf("%s  %04d-%02d-%02d %02d:%02d:%02d\n",
+            rtcOK ? "OK" : "INVALID",
             now.year(), now.month(), now.day(),
             now.hour(), now.minute(), now.second());
-        if (rtc.lostPower() || now.year() < 2024) {
-            Serial.println("[RTC] *** WARNING: clock invalid/lostPower — sync time from the app ***");
+        if (!rtcOK) {
+            Serial.println("[RTC] *** clock invalid/lostPower — DIAG will report rtc=FAIL and "
+                           "timestamps fall back until the app sends SETTIME ***");
         }
-    } else Serial.println("FAIL");
+    } else {
+        Serial.println("FAIL — DS3231 not responding (SDA=5 SCL=6)");
+    }
 
     initSDCard();
     restoreDetectionCount();

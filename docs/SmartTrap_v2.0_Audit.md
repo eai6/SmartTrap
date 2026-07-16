@@ -249,8 +249,9 @@ and exercised on a host harness with a mock DS3231 (11 cases: absent chip, non-h
 reseat-after-boot recovery, 23:59:59 rollover, year 2099, and four malformed inputs).
 `ERROR:NoRTC` is now documented in the protocol doc's `SETTIME` row and error list.
 
-**See F19** — boot sets `rtcOK = true` on a `lostPower` clock, which reintroduces exactly
-what this fix prevents. F5 alone does not make `rtc=OK` trustworthy.
+**See F19**, also now fixed — boot used to set `rtcOK = true` on a `lostPower` clock, which
+reintroduced exactly what this fix prevents. F5 alone did not make `rtc=OK` trustworthy;
+with both applied, presence and validity are required on every path that sets the flag.
 
 ---
 
@@ -550,6 +551,32 @@ those is arguably more correct than today's behavior, but *skipping the daily ph
 real functional change in the field — it is the one to think hardest about. The alternative
 is a distinct `rtcTimeValid` flag reported separately in `DIAG`, keeping `rtcOK` as
 presence-only and leaving the photo path alone.
+
+**Status: FIXED** *(2026-07-16)* — `rtcOK = !rtc.lostPower() && now.year() >= 2024`, so
+presence and validity are both required. Notes from applying it:
+
+- **The daily-photo concern was misplaced, and it argues *for* the fix.** Today a
+  `lostPower` trap does not take a working daily photo: `checkAndTakeDailyPhoto` compares
+  `h == DAILY_PHOTO_HOUR` against the *fictional* clock, so it fires when the year-2000
+  clock reaches 08:00 — an arbitrary real-world moment — and files it under a fake date,
+  while `lastPhotoDayTaken` tracks a fictional day. F19 doesn't cost a working feature; it
+  stops a misleading one. Nothing was lost by applying it.
+- **The downstream fallbacks already existed** and were written for exactly this case; they
+  simply never fired, because `rtcOK` was never false for a present-but-invalid chip.
+  `getDatePath()` → `/events/unknown`, `getTimestamp()` → `millis()`, `STATUS` → `unknown`,
+  `isWithinActiveHours()` → stay awake. No new branches were needed.
+- **The fix cannot strand a trap.** `RTC_DS3231::adjust()` clears the oscillator-stop flag
+  (verified in RTClib 2.1.4 — `statreg &= ~0x80`), so `SETTIME` both sets the clock and
+  makes `lostPower()` false. Dead cell → `rtcOK=false` → `SETTIME` → `rtcOK=true`, and it
+  survives the next reboot.
+- **The signal reaches the operator.** `DashboardScreen.tsx:34` already renders `diag.rtc`,
+  so a dead-cell trap now shows **RTC: FAIL** instead of a confident `OK`, and Settings
+  already exposes the sync. Manual, but the loop closes — which it never did before.
+
+Exercised on the host harness alongside F5 (16 cases): dead cell, absent chip, healthy
+clock, a stale-but-running clock with OSF clear and year 2000, the full
+dead-cell → SETTIME → reboot recovery chain, and confirmation that F19 doesn't weaken F5's
+refusal. **Bench-confirm** per the Phase 3 exit test — pull the coin cell.
 
 ---
 
@@ -907,7 +934,7 @@ to this phase.
 | Fix | Where |
 |-----|-------|
 | ~~**F5** — don't fake `rtcOK` on `SETTIME`~~ | ~~`:1153-1164`~~ — **done 2026-07-16** |
-| **F19** — boot must not mark a `lostPower` clock healthy | `:495-509` — **decide first**, see the finding; F5 is half a fix without it |
+| ~~**F19** — boot must not mark a `lostPower` clock healthy~~ | ~~`:495-509`~~ — **done 2026-07-16**; `rtc=OK` now means trustworthy on both paths |
 | **F14** — `volatile bool hasDetected` | `:172` |
 | **F4** — queue depth 16 + `ERROR:Busy` | `:930-933` (folded into F2) |
 | **F11** — drop the mic (or enable it); stop reporting `mic=OK` | `:589-608`, `:1027` |

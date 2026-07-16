@@ -123,6 +123,13 @@ SDINFO:total=29.7GB,used=1.2GB,free=28.5GB,pct=4
 ```
 `ir` is `CLEAR` (beam intact) or `BLOCKED`.
 
+`rtc=OK` means **the time is trustworthy**, not merely that the DS3231 answered. A chip
+that responds but lost power (dead coin cell, reading 2000-01-01) reports `rtc=FAIL` — the
+clock is present but its time is fiction, and the device says so rather than timestamping
+detections with it. `rtc=FAIL` is the cue to send `SETTIME`; the device recovers as soon as
+you do. While it is `FAIL`, `STATUS` reports `time=unknown` and events are filed under
+`/events/unknown` rather than a made-up date.
+
 ### DETECTIONS
 ```
 DETECTIONS:142
