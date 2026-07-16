@@ -237,6 +237,21 @@ if (!rtcOK && !rtc.begin()) { bleSend("ERROR:NoRTC"); return; }
 rtcOK = true;
 ```
 
+**Status: FIXED** *(2026-07-16)*. `cmdSetTime` now (a) range-checks the parsed fields —
+`sscanf` matching six integers said nothing about `2026-47-99` being a date, which would
+otherwise have been written to the chip; (b) retries `begin()` once and returns
+`ERROR:NoRTC` if the DS3231 is silent, so an absent chip can no longer be declared healthy;
+(c) reads the time back and compares epochs, because `adjust()` returns `void` and cannot
+report a wedged bus — a chip that ACKs but drops the write now sets `rtcOK = false` rather
+than passing. Epochs are compared **unsigned**: `unixtime()` is `uint32_t` and passes
+`INT32_MAX` in 2038, inside the range accepted here. Verified against RTClib 2.1.4 sources
+and exercised on a host harness with a mock DS3231 (11 cases: absent chip, non-holding chip,
+reseat-after-boot recovery, 23:59:59 rollover, year 2099, and four malformed inputs).
+`ERROR:NoRTC` is now documented in the protocol doc's `SETTIME` row and error list.
+
+**See F19** — boot sets `rtcOK = true` on a `lostPower` clock, which reintroduces exactly
+what this fix prevents. F5 alone does not make `rtc=OK` trustworthy.
+
 ---
 
 #### F6 · LOW · Unsanitized path in the HTTP file handler
@@ -487,6 +502,54 @@ an hour. **Fix:** an "attempted this hour" flag, or a retry counter with backoff
 No `SD_MMC.end()` before `esp_deep_sleep_start()`, so the card stays selected and drawing
 current — partly defeating the 14 µA figure in the README's power table. Not a corruption
 risk (files are closed after each write). **Fix:** add `SD_MMC.end()` to `prepareSleep()`.
+
+---
+
+#### F19 · MEDIUM · Boot marks an invalid clock healthy — the other half of F5
+`SmartTrap.ino:495-509` · *found 2026-07-16 while fixing F5; not in the original audit*
+
+F5 covered `SETTIME` faking `rtcOK`. The boot path has the mirror defect, and the code
+contradicts its own comment. The comment says the warning exists "so field timestamps aren't
+silently trusted until the user syncs from the app" — but nothing acts on it:
+
+```cpp
+if (rtc.begin()) {
+    rtcOK = true;                                   // ← set before the clock is checked
+    DateTime now = rtc.now();
+    if (rtc.lostPower() || now.year() < 2024) {
+        Serial.println("[RTC] *** WARNING: clock invalid/lostPower ... ***");   // warns only
+    }
+}
+```
+
+`rtcOK` conflates two different questions — *"did the DS3231 answer on I²C?"* and *"is its
+time trustworthy?"* — and only answers the first. A trap with a dead coin cell boots,
+reports `DIAG → rtc=OK`, and timestamps every detection to `/events/20000101`. **The phone
+app is never told anything is wrong**, so the user has no reason to send `SETTIME`. The
+serial warning is invisible on a pole in a maize field, which is the only place this happens.
+
+This defeats the point of the F5 fix: F5 stops a *bad* `SETTIME` from poisoning `rtcOK`,
+while boot poisons it for free. Both paths must agree that `rtc=OK` means "trustworthy".
+
+**Fix** — gate `rtcOK` on validity, not just presence:
+
+```cpp
+if (rtc.begin()) {
+    DateTime now = rtc.now();
+    rtcOK = !rtc.lostPower() && now.year() >= 2024;   // presence AND validity
+    if (!rtcOK) Serial.println("[RTC] *** clock invalid — DIAG will report rtc=FAIL until SETTIME ***");
+}
+```
+
+**This changes field behavior — decide deliberately before applying.** With `rtcOK` false
+until synced: the daily photo is skipped (`:786`) rather than filed under a fictional date;
+`isWithinActiveHours()` returns `true` (`:1337`) so the trap stays awake instead of sleeping
+on a bogus schedule; detection timestamps fall back rather than claiming the year 2000; and
+`DIAG` reports `rtc=FAIL`, which is what finally tells the app to call `SETTIME`. Each of
+those is arguably more correct than today's behavior, but *skipping the daily photo* is a
+real functional change in the field — it is the one to think hardest about. The alternative
+is a distinct `rtcTimeValid` flag reported separately in `DIAG`, keeping `rtcOK` as
+presence-only and leaving the photo path alone.
 
 ---
 
@@ -843,7 +906,8 @@ to this phase.
 
 | Fix | Where |
 |-----|-------|
-| **F5** — don't fake `rtcOK` on `SETTIME` | `:1153-1164` |
+| ~~**F5** — don't fake `rtcOK` on `SETTIME`~~ | ~~`:1153-1164`~~ — **done 2026-07-16** |
+| **F19** — boot must not mark a `lostPower` clock healthy | `:495-509` — **decide first**, see the finding; F5 is half a fix without it |
 | **F14** — `volatile bool hasDetected` | `:172` |
 | **F4** — queue depth 16 + `ERROR:Busy` | `:930-933` (folded into F2) |
 | **F11** — drop the mic (or enable it); stop reporting `mic=OK` | `:589-608`, `:1027` |
@@ -852,11 +916,14 @@ to this phase.
 | **M6**, **M7** — catch the rejections | `DashboardScreen.tsx`, `ScanScreen.tsx` |
 
 **Exit test:** pull the RTC and confirm `SETTIME` returns `ERROR:NoRTC` rather than
-poisoning every timestamp — then flash `SetRTC` (restored in Phase 0, per **D5**) and confirm
-its boot output distinguishes "RTC not found" from "RTC present, `lostPower` true". That pair
-is the check: F5 makes the bad clock *refuse*, SetRTC tells you *why*. Download two same-named
-frames from different event days and confirm both survive. Trigger a burst while browsing
-files and confirm the app gets `ERROR:Busy`, not silence.
+poisoning every timestamp — then reseat it and confirm `SETTIME` recovers *without* a reboot
+(the fix retries `begin()`). Flash `SetRTC` (restored in Phase 0, per **D5**) and confirm its
+boot output distinguishes "RTC not found" from "RTC present, `lostPower` true". That pair is
+the check: F5 makes the bad clock *refuse*, SetRTC tells you *why*. If **F19** is applied,
+also pull the coin cell and confirm `DIAG` reports `rtc=FAIL` rather than `rtc=OK` alongside
+year-2000 timestamps. Download two same-named frames from different event days and confirm
+both survive. Trigger a burst while browsing files and confirm the app gets `ERROR:Busy`, not
+silence.
 
 ### Phase 4 — Power & polish *(half a day)*
 

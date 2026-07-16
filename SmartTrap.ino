@@ -1156,14 +1156,56 @@ void cmdReset() {
 void cmdSetTime(const String& iso) {
     // Expect "YYYY-MM-DD HH:MM:SS"
     int y, mo, d, h, mi, s;
-    if (sscanf(iso.c_str(), "%d-%d-%d %d:%d:%d", &y, &mo, &d, &h, &mi, &s) == 6) {
-        rtc.adjust(DateTime(y, mo, d, h, mi, s));
-        rtcOK = true;
-        bleSend("OK:SETTIME");
-        Serial.printf("[RTC] Set to %04d-%02d-%02d %02d:%02d:%02d (from app)\n", y, mo, d, h, mi, s);
-    } else {
+    if (sscanf(iso.c_str(), "%d-%d-%d %d:%d:%d", &y, &mo, &d, &h, &mi, &s) != 6) {
         bleSend("ERROR:BadTimeFormat");
+        return;
     }
+
+    // sscanf matched six integers, which says nothing about them being a date.
+    // Month 47 would otherwise be written to the chip and read back as garbage.
+    if (y < 2024 || y > 2099 || mo < 1 || mo > 12 || d < 1 || d > 31 ||
+        h > 23 || mi > 59 || s > 59 || h < 0 || mi < 0 || s < 0) {
+        bleSend("ERROR:BadTimeFormat");
+        return;
+    }
+
+    // Never mark a clock healthy that we cannot talk to. rtcOK means only "the
+    // DS3231 answered on I2C" — if it never did, try once more here (the chip
+    // may have been reseated since boot) and refuse if it is still silent.
+    // Without this, one SETTIME turns an absent RTC into rtc=OK forever and
+    // every timestamp after it is fiction.
+    if (!rtcOK && !rtc.begin()) {
+        Serial.println("[RTC] SETTIME refused — DS3231 not responding (SDA=5 SCL=6)");
+        bleSend("ERROR:NoRTC");
+        return;
+    }
+
+    DateTime target(y, mo, d, h, mi, s);
+    rtc.adjust(target);
+
+    // adjust() cannot fail loudly — it writes and returns void. Read back, or a
+    // wedged bus looks identical to success. Compare epochs rather than fields
+    // so a set at 23:59:59 doesn't false-fail on the date rolling over.
+    // Unsigned throughout: unixtime() is uint32_t and passes INT32_MAX in 2038,
+    // within the range accepted above. Signed compare happens to work anyway
+    // (both sides wrap alike and the difference is small), but only via
+    // implementation-defined narrowing — this way there's nothing to reason about.
+    // An absent chip reads back as year 2000, so `read < wrote` catches it.
+    DateTime rb = rtc.now();
+    uint32_t wrote = target.unixtime(), read = rb.unixtime();
+    if (read < wrote || read - wrote > 2) {
+        rtcOK = false;   // the chip ACKed but did not hold the write
+        Serial.printf("[RTC] SETTIME failed readback — wrote %04d-%02d-%02d %02d:%02d:%02d, "
+                      "read %04d-%02d-%02d %02d:%02d:%02d\n",
+                      y, mo, d, h, mi, s,
+                      rb.year(), rb.month(), rb.day(), rb.hour(), rb.minute(), rb.second());
+        bleSend("ERROR:NoRTC");
+        return;
+    }
+
+    rtcOK = true;
+    bleSend("OK:SETTIME");
+    Serial.printf("[RTC] Set to %04d-%02d-%02d %02d:%02d:%02d (from app)\n", y, mo, d, h, mi, s);
 }
 
 // ============================================================================

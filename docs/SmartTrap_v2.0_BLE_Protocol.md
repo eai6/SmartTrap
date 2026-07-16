@@ -99,7 +99,7 @@ All commands are UTF‑8 text, one command per write, no trailing newline requir
 | `GETCANCEL`                     | Abort an in‑progress `GET`                  |
 | `DELETE:<name>`                 | Delete a file                               |
 | `RESET`                         | Delete `/events` + `/logs`, count → 0       |
-| `SETTIME:YYYY-MM-DD HH:MM:SS`   | Set the DS3231 RTC                           |
+| `SETTIME:YYYY-MM-DD HH:MM:SS`   | Set the DS3231 RTC. `OK:SETTIME`, or `ERROR:BadTimeFormat` (unparseable / out of range) / `ERROR:NoRTC` (chip absent or write didn't stick — the clock is **not** set; do not trust timestamps) |
 | `WIFI:ON` / `WIFI:OFF`          | Raise / drop the image‑download WiFi hotspot|
 | `USB`                           | Start USB Mass Storage (wired offload)      |
 
@@ -175,8 +175,12 @@ OK:<context>            e.g. OK:SETTIME
 RESET:OK
 DELETED:<name>
 PONG
-ERROR:<reason>          e.g. ERROR:AuthRequired, ERROR:NoSuchFile
+ERROR:<reason>          e.g. ERROR:AuthRequired, ERROR:NoSuchFile, ERROR:NoRTC
 ```
+
+`ERROR:` is terminal for the command that provoked it — the device sends nothing
+further for that request. A client that ignores `ERROR:` frames will wait forever
+on a reply that is never coming (see audit **M2**).
 
 ---
 
