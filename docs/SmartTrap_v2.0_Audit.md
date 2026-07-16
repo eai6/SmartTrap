@@ -625,6 +625,52 @@ on a compiler or optimization-level bump.
 
 **Fix:** `volatile bool hasDetected = false;`
 
+**Status: FIXED** *(2026-07-16)* — applied as written. Two things worth recording, because
+both sharpen the finding:
+
+**1. `cmdReset()` is the live race — the recording path isn't.** The detection path
+(`:791-792`) writes `lastDetectionTime` then `hasDetected` while the interrupt is *disabled*
+(`irInterruptDisable()` at `:757`, re-enabled at `:796`), so it was never exposed.
+`cmdReset()` clears the flag at `:1212` with the interrupt **armed** and no bracket. That is
+the one site where a sunk store could actually be observed by the ISR — worth naming, since
+"it's written from loop context" reads as uniformly safe and isn't.
+
+**2. It was not a no-op — the disassembly proves the fix changes generated code.** Xtensa
+emits a `memw` barrier for each volatile access. Before, `hasDetected`'s neighbours each got
+one and it did not:
+
+```
+  memw                     ← volatile lastIRTime
+  l32i.n  a8, a9, 0
+  l32r    a8, ... <hasDetected>
+  l8ui    a8, a8, 0        ← bare load, no barrier
+  memw                     ← volatile lastDetectionTime
+  l32i    a8, a8, 0
+```
+
+After, the barrier appears on both sides of the contract — the ISR's read:
+
+```
+  l32r    a8, ... <hasDetected>
+  memw                     ← now emitted
+  l8ui    a8, a8, 0
+```
+
+…and `cmdReset()`'s write (its `memw` count goes 6 → 7, the new one immediately preceding
+the `s8i` that stores `false`). Cost: **20 bytes of flash** (1,394,409 vs 1,394,389). That
+is the whole price of the fix.
+
+So the audit's "works today by luck" was right, and more precisely so than it knew: the ISR
+*does* reload the value (it's a global read from a non-inlined function, so it must), but it
+reloads it **without the barrier its neighbours get**. The latent bug was never the reload —
+it was ordering.
+
+**Verified on hardware:** flashed; boots clean, `[IR] Interrupt enabled (FALLING edge, 4
+receivers on D7)`, `[IR] Beam intact at startup — all 4 beams OK`, no assert, no reboot.
+**Not verified:** an actual beam-break detection under cooldown — that needs someone to break
+the beam. The race this fixes is in any case not reproducible on demand; the argument for the
+fix is the memory contract and the disassembly above, not a failing test.
+
 ---
 
 #### F15 · LOW · No state survives deep sleep → duplicate daily photo, lost cooldown

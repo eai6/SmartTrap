@@ -195,7 +195,14 @@ bool cameraOK = false, micOK = false, sdOK = false;
 volatile bool irTriggered = false;
 volatile unsigned long lastIRTime = 0;
 volatile unsigned long lastDetectionTime = 0;
-bool hasDetected = false;
+// volatile because irBeamBreakISR() reads this to enforce the post-detection
+// cooldown, while loop() and cmdReset() write it. cmdReset() is the live race:
+// unlike the recording path (which brackets its writes with irInterruptDisable/
+// Enable), it clears the flag with the interrupt armed. Without volatile the
+// compiler is free to sink the store past the volatile lastDetectionTime write
+// next to it, letting the ISR observe hasDetected=true against a stale timestamp
+// and fire a detection during cooldown.
+volatile bool hasDetected = false;
 volatile unsigned long irTransitionCount = 0;
 volatile bool isRecording = false;
 
