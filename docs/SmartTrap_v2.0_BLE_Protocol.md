@@ -67,12 +67,26 @@ negotiation fails the app falls back to 23‑byte (20‑byte payload) chunks.
   set in firmware (`BLE_PASSKEY`, default `123456`).
 - First connection: the phone is prompted to pair and enter the passkey. The OS
   stores the bond; later connections are silent.
-- Commands that read/modify data (`LIST`, `GET`, `DELETE`, `RESET`, `SETTIME`,
-  `WIFI`, `USB`) require an **authenticated (bonded)** link. Read‑only status
-  commands (`STATUS`, `DIAG`, `DETECTIONS`) are allowed pre‑bond so a phone can
-  identify the trap before pairing.
-- The legacy plaintext `AUTH:<password>` command is still accepted as a fallback
-  for the old web client, but bonding is the supported path for the mobile app.
+- **Every command requires a bonded link — including `STATUS`, `DIAG`,
+  `DETECTIONS`, and `PING`.** The CMD characteristic is declared `WRITE_ENC` and the
+  NOTIFY characteristic `READ_ENC`, so the *first write of any kind* returns
+  Insufficient Authentication, which is what makes the phone show the passkey prompt.
+  There is no pre‑bond command surface.
+- A phone identifies the trap **before** pairing from the advertised device name
+  (`SmartTrap_001`) and service UUID — it does not need `STATUS` for that.
+- The legacy plaintext `AUTH:<password>` command still exists in the firmware, but it
+  is now unreachable in practice: you cannot write `AUTH:` without already having an
+  encrypted link, which is the thing `AUTH:` was there to substitute for. Treat it as
+  dead code pending removal.
+
+> **Changed 2026-07-16.** This section previously said read‑only commands were
+> "allowed pre‑bond so a phone can identify the trap before pairing". That described
+> an intent the firmware never implemented — and worse, *nothing* triggered pairing at
+> all, so the bonded commands were simply unreachable and the app hung on the first
+> tap of Files (audit **F1**/**M1**/**D4**). The `_ENC` flags fix that; the cost is
+> that the pre‑bond read surface is gone. If it is ever genuinely needed, add a second
+> *unencrypted* characteristic for it rather than removing these flags — dropping them
+> disables pairing entirely and returns you to the original bug.
 
 ---
 
@@ -80,7 +94,7 @@ negotiation fails the app falls back to 23‑byte (20‑byte payload) chunks.
 
 All commands are UTF‑8 text, one command per write, no trailing newline required.
 
-### Read‑only (no bond required)
+### Read‑only (non‑destructive — but still requires a bonded link, see §3)
 
 | Command       | Purpose                                            |
 | ------------- | -------------------------------------------------- |

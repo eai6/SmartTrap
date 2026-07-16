@@ -135,16 +135,53 @@ This also disposes of the theory that F11's dead microphone starves BLE — the 
 | **(a)** ESP32 core **< 3.3.7** + NimBLE 1.4.x | Downgrade the core; no code changes | Pins the whole project to an EOL BLE library and an aging core. A dead end, but unblocks a bench demo *today*. |
 | **(b)** ESP32 core ≥ 3.3.7 + NimBLE **≥ 2.3.8** | Port the BLE code to the 2.x API | The real fix. `onWrite`/`onRead` callbacks take `NimBLEConnInfo&`, `ble_gap_conn_desc` is replaced, advertising and security APIs moved. Touches every site F1 touches — **do F1 and F20(b) as one job**, not twice. |
 
-**Applied now:** a compile-time guard (`:71-95`) that catches precisely the broken
-combination — core ≥ 3.3.7 with NimBLE 1.4.x — and fails the build with an actionable
-message. Verified to fire on 1.4.3 + core 3.3.10 and to stay silent otherwise. A boot loop
-in a maize field is the worst way to learn this; a compile error is the cheapest.
-**The build now fails by design until (a) or (b) is chosen.** That is the honest state: the
-previous "it compiles" was only ever true because nothing had been flashed.
-
 **This resequences the whole plan.** Phases 1–3 assume a device that boots. It doesn't.
 F20 comes before everything — F1, M1, M2, M3 and the Phase 1 exit test are all unreachable
 until BLE initializes. See Phase 0.5.
+
+**Status: FIXED** *(2026-07-16)* — resolved via **option (b)**: the BLE layer was ported to
+the NimBLE 2.x API and **F1 was folded into the same pass**, since both rewrite the same
+callbacks. The version guard is now inverted — it requires `NIMBLE_CPP_VERSION >= 2.3.8` and
+refuses to build against 1.x.
+
+Ported surface (8 sites, all verified against the NimBLE 2.5.0 headers rather than from
+memory):
+
+| 1.4.x | 2.x |
+|---|---|
+| `onConnect(NimBLEServer*)` | `onConnect(NimBLEServer*, NimBLEConnInfo&)` |
+| `onDisconnect(NimBLEServer*)` | `onDisconnect(NimBLEServer*, NimBLEConnInfo&, int reason)` |
+| `onMTUChange(uint16_t, ble_gap_conn_desc*)` | `onMTUChange(uint16_t, NimBLEConnInfo&)` |
+| `onAuthenticationComplete(ble_gap_conn_desc*)` | `onAuthenticationComplete(NimBLEConnInfo&)` |
+| `onWrite(NimBLECharacteristic*)` | `onWrite(NimBLECharacteristic*, NimBLEConnInfo&)` |
+| `desc->sec_state.encrypted` | `connInfo.isEncrypted()` |
+| `setPower(ESP_PWR_LVL_P9)` | `setPower(9)` — dBm; the enum is gone |
+| `adv->setScanResponse(true)` | `adv->enableScanResponse(true)` |
+
+All callbacks are now marked `override`, so the next signature change is a compile error
+rather than a callback that silently never fires — which is the failure mode that made F1
+hard to spot in the first place.
+
+**Verified on hardware** (XIAO ESP32S3 Sense, core 3.3.10, NimBLE 2.5.0). The trap boots and
+stays up — a 30-second soak shows **1 boot, 0 asserts, 0 reboots**, versus a reboot every
+~3 seconds before:
+
+```
+[RTC] Initializing... OK  2026-07-16 18:30:30
+[SD] OK (15185 MB)   [CAM] OK (OV3660)   [MIC] OK
+[BLE] Advertising as "SmartTrap_001" (passkey 123456)
+[IR] Beam intact at startup — all 4 beams OK
+>>> System ready. Connect with the SmartTrap app (BLE). <<<
+[HEARTBEAT] Det:51 IRtrig:0 Cooldown:0s Beam:Intact BLE:adv WiFi:off
+```
+
+Flash cost of the port: **1,394,389 bytes** vs 1,401,586 on 1.4.3 — slightly *smaller*.
+RAM: 99,520 vs 99,060 globals. No meaningful change either way; the "1.4.x is lighter"
+intuition doesn't hold here.
+
+**Still unverified:** the pairing prompt itself (F1) needs a phone — see the Phase 1 exit
+test. The firmware advertises and the `_ENC` flags are set, but nobody has entered the
+passkey against this build yet.
 
 ---
 
@@ -196,6 +233,21 @@ commands. That is likely acceptable — and arguably better, since §3 of the pr
 pre-bond `STATUS` must genuinely stay open, split it onto a second unencrypted
 write characteristic rather than weakening the gate. **Update the protocol doc §3 either
 way** — it currently describes a security model the code does not implement.
+
+**Status: FIXED** *(2026-07-16)* — applied as written, folded into the **F20** NimBLE 2.x
+port since both rewrite the same callbacks. `READ_ENC` is on the notify characteristic and
+`WRITE_ENC` on the command characteristic, so the first write from the app raises the
+passkey prompt.
+
+The caveat above was accepted deliberately: the whole service is now bonded, including
+`STATUS`/`DIAG`/`DETECTIONS`/`PING`. In practice this *helps* — the app's first `STATUS`
+write triggers pairing, which is also the answer to **M1** (the app never sends `AUTH`,
+and now it doesn't need to). Protocol doc §3 updated to describe what the code actually
+does, closing **D4**.
+
+**Hardware status:** the firmware advertises with the flags set and boots clean (see F20).
+**The passkey prompt itself is not yet verified** — that needs a phone, and is the Phase 1
+exit test. Setting `_ENC` is necessary for pairing; only a real central proves it sufficient.
 
 ---
 
@@ -993,7 +1045,11 @@ painful.
 - **D3 · Protocol doc §2 documents the broken 23-MTU fallback** (**F3**) as working.
 - **D4 · Protocol doc §3 documents a security model the firmware doesn't implement**
   (**F1**) — specifically the claim that read-only commands are allowed pre-bond, which is
-  moot when bonding never happens.
+  moot when bonding never happens. **FIXED 2026-07-16:** §3 now describes what the code
+  actually does — the whole service is bonded, the first write of any kind raises the
+  passkey prompt, and a phone identifies the trap from the advertised name rather than a
+  pre-bond `STATUS`. The §4 "no bond required" heading was corrected to match, and the
+  now-unreachable legacy `AUTH:` path is flagged as dead code pending removal.
 
 ---
 
@@ -1083,8 +1139,8 @@ it does not. Nothing downstream is testable until this is done — the Phase 1 e
 
 | Fix | Where | Note |
 |-----|-------|------|
-| **F20** — resolve the NimBLE/core incompatibility | `SmartTrap_eai6.ino:67`, `README.md:145` | **Decide (a) or (b) first** — see the finding. (b) = port to NimBLE 2.x, and should be merged with **F1**'s fix since both rewrite the same callbacks. |
-| **F21** — README build settings don't produce a working build | `README.md:134-138` | The partition scheme is unspecified, so the board default is used and the link fails at **106%** of app space. One line. |
+| ~~**F20** — resolve the NimBLE/core incompatibility~~ | ~~`SmartTrap_eai6.ino:67`~~ | **done 2026-07-16** — took option (b): ported to NimBLE 2.x, **F1 folded in**. Guard now requires ≥ 2.3.8. |
+| ~~**F21** — README build settings don't produce a working build~~ | ~~`README.md:134-138`~~ | **done 2026-07-16** — partition scheme documented; `huge_app` / `max_app_8MB`. |
 | ~~**F22** — sketch folder name ≠ sketch name~~ | ~~repo root~~ | **done 2026-07-16** — renamed to `SmartTrap_eai6.ino`; the repo now builds and flashes in place. |
 | ~~**F7**~~ | — | **Do not apply.** Superseded by F20; its guard is a no-op and its direction is backwards. |
 
@@ -1092,6 +1148,11 @@ it does not. Nothing downstream is testable until this is done — the Phase 1 e
 `[SD]`, `[CAM]`, `[MIC]`, then BLE advertising, with no `assert failed` and no `Rebooting...`.
 Confirm `SmartTrap_001` is visible from a phone's BLE scanner. That is the real Phase 1
 precondition. Until it holds, every finding below is theory.
+
+**PASSED** *(2026-07-16, hardware)* — 30-second soak: 1 boot, 0 asserts, 0 reboots;
+`[BLE] Advertising as "SmartTrap_001"`, `>>> System ready`, heartbeat reporting `BLE:adv`.
+Run `./tools/trap.sh boot` to reproduce. The remaining half of the exit test — *seeing
+`SmartTrap_001` from a phone's scanner* — needs a phone and is untested.
 
 ### Phase 1 — Make the app functional *(half a day)*
 

@@ -149,26 +149,22 @@ D8-D10      → RESERVED (SD Card - do not use)
 Install via `Sketch → Include Library → Manage Libraries`:
 
 - `RTClib` - DS3231 real-time clock
-- `NimBLE-Arduino` (by h2zero) - low-RAM BLE stack — **version matters, see below**
+- `NimBLE-Arduino` (by h2zero) — **version 2.3.8 or later**. Not 1.4.x. ⚠️
 
-> 🛑 **NimBLE version vs. ESP32 core version — read this before flashing.**
+> ⚠️ **NimBLE must be ≥ 2.3.8 — this is not a preference.**
 >
-> **NimBLE-Arduino 1.4.x crashes on init with ESP32 core ≥ 3.3.7.** The device
-> boot-loops every ~3 seconds inside `NimBLEDevice::init()`, before `setup()` finishes —
-> no BLE, no detection, nothing. It is not a RAM problem and not a wiring problem; NimBLE
-> fixed it in **2.3.8** and 1.4.x (end-of-life) never got the fix. Verified on hardware.
+> **NimBLE-Arduino 1.4.x crashes on init with ESP32 core ≥ 3.3.7.** The trap boot-loops
+> every ~3 seconds inside `NimBLEDevice::init()`, before `setup()` finishes — no BLE, no
+> detection, nothing, and no hint as to why. It isn't RAM and it isn't wiring; NimBLE fixed
+> it in **2.3.8**, and 1.4.x is end-of-life and never got the fix.
 >
-> The firmware's BLE code is currently written against the **1.4.x** API, so pick one:
+> Older docs (and the audit's original F7) told you to pin **1.4.x**. That advice was
+> backwards and will brick a bench unit. The firmware now targets the **2.x API** and has a
+> compile-time guard that refuses to build against 1.x rather than letting you discover this
+> as a boot loop in a field. Verified on hardware: XIAO ESP32S3 Sense + core 3.3.10 +
+> NimBLE 2.5.0 boots clean and advertises. See `docs/SmartTrap_v2.0_Audit.md` **F20**.
 >
-> | | ESP32 core | NimBLE | Code changes |
-> |---|---|---|---|
-> | **(a)** | **< 3.3.7** (e.g. 3.2.x) | 1.4.3 | none — works as-is |
-> | **(b)** | ≥ 3.3.7 (e.g. 3.3.10) | ≥ 2.3.8 | **BLE code must be ported to the 2.x API** |
->
-> Option (a) is the quickest path to a working bench unit; (b) is the maintainable one.
-> The firmware has a compile-time guard that refuses the broken combination rather than
-> letting you discover it as a boot loop in the field. See `docs/SmartTrap_v2.0_Audit.md`
-> **F20**.
+> If Library Manager offers you 1.4.3, you are looking at the wrong entry — take the latest.
 
 > WiFi and `WebServer` ship with the ESP32 core — no extra install. Do **not**
 > also enable the classic Bluedroid BLE; NimBLE replaces it.

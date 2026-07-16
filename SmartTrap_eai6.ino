@@ -66,32 +66,26 @@
 // BLE (NimBLE) + WiFi
 #include <NimBLEDevice.h>
 
-// ── NimBLE / core compatibility ───────────────────────────────────────────────
-// The BLE code below is written against the NimBLE-Arduino 1.4.x API. That is a
-// PROBLEM on modern cores, not a preference:
+// ── NimBLE version requirement ────────────────────────────────────────────────
+// The BLE code below targets the NimBLE-Arduino 2.x API, and >= 2.3.8 specifically.
 //
-//   NimBLE-Arduino 1.4.x CRASHES INSIDE NimBLEDevice::init() on ESP32 Arduino
-//   core >= 3.3.7. The device boot-loops in esp_bt_controller_init before
-//   setup() ever finishes — no BLE, no detection, nothing. NimBLE fixed it in
-//   2.3.8 ("Crash on init with esp32 devices with Arduino core 3.3.7 and
-//   later"); 1.4.x never got the fix and is end-of-life.
-//
+// Why not 1.4.x (which this firmware originally used): NimBLE 1.4.x CRASHES inside
+// NimBLEDevice::init() on ESP32 Arduino core >= 3.3.7 — the device boot-loops in
+// esp_bt_controller_init before setup() ever finishes. No BLE, no detection, and
+// no clue why. NimBLE fixed it in 2.3.8 ("Crash on init with esp32 devices with
+// Arduino core 3.3.7 and later"); 1.4.x is end-of-life and never got the fix.
 // Verified on hardware (XIAO ESP32S3 Sense, core 3.3.10): a sketch containing
 // nothing but NimBLEDevice::init() boot-loops on 1.4.3 and runs clean on 2.5.0.
+// It is not a RAM problem — 215 KB of internal heap was free at the crash.
 //
-// So there are exactly two working configurations:
-//   (a) core < 3.3.7  +  NimBLE 1.4.x   — what this code currently compiles for
-//   (b) core >= 3.3.7 +  NimBLE >= 2.3.8 — needs the BLE code ported to the 2.x API
-//
-// This guard catches the broken third combination at compile time instead of
-// letting it fail as an unexplained boot loop in the field. NIMBLE_CPP_VERSION_MAJOR
-// comes from NimBLECppVersion.h, which only 2.x ships and only 2.x includes from
-// NimBLEDevice.h — so "not defined" means 1.4.x. (Do NOT guard on
-// NIMBLE_VERSION_MAJOR: no released version defines it, so it never fires.)
-#if defined(ESP_ARDUINO_VERSION) && ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 3, 7)
-#  if !defined(NIMBLE_CPP_VERSION_MAJOR)
-#    error "NimBLE-Arduino 1.4.x crashes on init with ESP32 core >= 3.3.7 (fixed in NimBLE 2.3.8) — this WILL boot-loop. Either downgrade the ESP32 core below 3.3.7, or upgrade NimBLE to >= 2.3.8 and port the BLE code to the 2.x API. See docs/SmartTrap_v2.0_Audit.md F20."
-#  endif
+// NIMBLE_CPP_VERSION* come from NimBLECppVersion.h, which only 2.x ships and only
+// 2.x's NimBLEDevice.h includes — so "not defined" means a 1.x install. (Do NOT
+// guard on NIMBLE_VERSION_MAJOR: no released version defines it, so it silently
+// never fires.) See docs/SmartTrap_v2.0_Audit.md F20.
+#if !defined(NIMBLE_CPP_VERSION_MAJOR)
+#  error "NimBLE-Arduino 1.x detected. This firmware requires NimBLE-Arduino >= 2.3.8 — 1.4.x boot-loops on ESP32 core >= 3.3.7. In Library Manager, update NimBLE-Arduino to 2.3.8 or later."
+#elif NIMBLE_CPP_VERSION < NIMBLE_CPP_VERSION_VAL(2, 3, 8)
+#  error "NimBLE-Arduino >= 2.3.8 required: earlier versions crash on init with ESP32 core >= 3.3.7. Update NimBLE-Arduino in Library Manager."
 #endif
 
 #include <WiFi.h>
@@ -895,31 +889,40 @@ void logDailyPhoto(String path, DateTime now) {
 // BLE — SERVER, CALLBACKS, COMMAND PIPELINE
 // ============================================================================
 
+// NimBLE 2.x callback signatures: every one of these takes a NimBLEConnInfo&, and
+// the raw ble_gap_conn_desc* of 1.4.x is gone. `override` is deliberate — it turns
+// a future signature change into a compile error rather than a callback that
+// silently never fires.
 class ServerCallbacks : public NimBLEServerCallbacks {
-    void onConnect(NimBLEServer* s) {
+    void onConnect(NimBLEServer* s, NimBLEConnInfo& connInfo) override {
         bleConnected = true;
-        Serial.println("[BLE] Client connected");
+        Serial.printf("[BLE] Client connected — %s\n",
+                      connInfo.getAddress().toString().c_str());
     }
-    void onDisconnect(NimBLEServer* s) {
+    void onDisconnect(NimBLEServer* s, NimBLEConnInfo& connInfo, int reason) override {
         bleConnected = false;
         bleEncrypted = false;
         legacyAuthed = false;
         bleMTU = 23;
-        Serial.println("[BLE] Client disconnected — re-advertising");
+        // reason is a BLE_HS_* / BLE_ERR_* code — worth printing, since a pairing
+        // rejection and a walked-away phone look identical without it.
+        Serial.printf("[BLE] Client disconnected (reason=0x%02x) — re-advertising\n", reason);
         NimBLEDevice::startAdvertising();
     }
-    void onMTUChange(uint16_t MTU, ble_gap_conn_desc* desc) {
+    void onMTUChange(uint16_t MTU, NimBLEConnInfo& connInfo) override {
         bleMTU = MTU;
         Serial.printf("[BLE] MTU = %u\n", MTU);
     }
-    void onAuthenticationComplete(ble_gap_conn_desc* desc) {
-        bleEncrypted = desc->sec_state.encrypted;
-        Serial.printf("[BLE] Auth complete — encrypted=%d\n", bleEncrypted);
+    void onAuthenticationComplete(NimBLEConnInfo& connInfo) override {
+        bleEncrypted = connInfo.isEncrypted();
+        Serial.printf("[BLE] Auth complete — encrypted=%d bonded=%d authenticated=%d\n",
+                      connInfo.isEncrypted(), connInfo.isBonded(), connInfo.isAuthenticated());
     }
 };
 
 class CmdCallbacks : public NimBLECharacteristicCallbacks {
-    void onWrite(NimBLECharacteristic* c) {
+    void onWrite(NimBLECharacteristic* c, NimBLEConnInfo& connInfo) override {
+        // getValue() returns NimBLEAttValue in 2.x; it converts to std::string.
         std::string v = c->getValue();
         if (v.empty()) return;
         bleQueueCommand(String(v.c_str()));
@@ -928,9 +931,9 @@ class CmdCallbacks : public NimBLECharacteristicCallbacks {
 
 void initBLE() {
     NimBLEDevice::init(DEVICE_NAME);
-    NimBLEDevice::setPower(ESP_PWR_LVL_P9);
+    NimBLEDevice::setPower(9);   // 2.x takes dBm directly; the ESP_PWR_LVL_P9 enum is gone
 
-    // Bonded + passkey pairing (encrypted link). The trap displays the passkey
+    // Bonded + passkey pairing (encrypted link). The trap "displays" the passkey
     // (it's fixed in firmware); the phone enters it on first connect.
     NimBLEDevice::setSecurityAuth(true, true, true);   // bond, MITM, secure-connections
     NimBLEDevice::setSecurityIOCap(BLE_HS_IO_DISPLAY_ONLY);
@@ -941,21 +944,35 @@ void initBLE() {
 
     NimBLEService* svc = bleServer->createService(BLE_SERVICE_UUID);
 
+    // F1: the _ENC flags are what actually trigger pairing. Without them the
+    // central never gets an Insufficient Authentication response, so it never
+    // prompts for the passkey, so onAuthenticationComplete never fires, so
+    // bleEncrypted stays false forever and every gated command returns
+    // ERROR:AuthRequired. Configuring bonding above is necessary but not
+    // sufficient — NimBLE does not send a Security Request on its own, and
+    // neither iOS nor Android initiates pairing spontaneously.
+    //
+    // Consequence, deliberate: this makes the *whole* service bonded, including
+    // the nominally-open STATUS/DIAG/DETECTIONS/PING. The first write from the
+    // app raises the passkey prompt, and everything works after that. If pre-bond
+    // STATUS ever needs to be readable by an unpaired phone, give it its own
+    // unencrypted characteristic rather than dropping these flags. The protocol
+    // doc is updated to match.
     bleNotifyCh = svc->createCharacteristic(
         BLE_NOTIFY_UUID,
-        NIMBLE_PROPERTY::NOTIFY | NIMBLE_PROPERTY::READ);
+        NIMBLE_PROPERTY::NOTIFY | NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::READ_ENC);
 
     NimBLECharacteristic* cmdCh = svc->createCharacteristic(
         BLE_CMD_UUID,
-        NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+        NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR | NIMBLE_PROPERTY::WRITE_ENC);
     cmdCh->setCallbacks(new CmdCallbacks());
 
-    svc->start();
+    svc->start();   // no-op in 2.x (services start with the server); kept for clarity
 
     NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
     adv->addServiceUUID(BLE_SERVICE_UUID);
     adv->setName(DEVICE_NAME);
-    adv->setScanResponse(true);
+    adv->enableScanResponse(true);   // 2.x rename of setScanResponse()
     NimBLEDevice::startAdvertising();
 
     Serial.printf("[BLE] Advertising as \"%s\" (passkey %06d)\n", DEVICE_NAME, BLE_PASSKEY);
