@@ -667,10 +667,55 @@ away.
 - **D1 · The repository has no commits.** `git init` has been run; everything is untracked.
   There is no rollback point and no history for a change this large. **This should be fixed
   first** — see Phase 0.
-- **D2 · README links to files that don't exist here.** `smartTrap_client.png`,
-  `hardware.jpeg`, and four `docs/SmartTrap_v1.0_*.md` guides are referenced; only
-  `docs/SmartTrap_v2.0_BLE_Protocol.md` exists. This may be an artifact of a partial copy —
-  confirm against the full repo before "fixing".
+- **D2 · This tree is a partial copy of the upstream repo.** *(Confirmed 2026-07-16 — the
+  original finding scoped this to README links and asked for confirmation; both are now
+  resolved.)* This is **not** a clone of the v1.9 repo: `origin` here is
+  `eai6/SmartTrap.git`, upstream is `Team-Insect-Net/SmartTrap.git`, and this tree has no
+  commits. Files were copied by hand and the copy was incomplete. Every referenced-but-absent
+  path below **exists upstream** at `/Users/edwardamoah/Documents/GitHub/SmartTrap`, so these
+  are recoverable by copy, not rewrites:
+
+  | Missing here | Referenced by | Upstream path |
+  |---|---|---|
+  | `LICENSE` | `README.md:325`, **and every source header** | present at repo root |
+  | `smartTrap_client.png` | `README.md` | present at repo root |
+  | `hardware.jpeg` | `README.md` | present at repo root |
+  | `docs/SmartTrap_v1.0_Field_Guide.md` | `README.md` | `docs/` |
+  | `docs/SmartTrap_v1.0_Firmware_Guide.md` | `README.md` | `docs/` |
+  | `docs/SmartTrap_v1.0_Hardware_Guide.md` | `README.md` | `docs/` |
+  | `docs/SmartTrap_v1.0_Quick_Reference.md` | `README.md` | `docs/` |
+  | `SmartTrap_v1.0_Client.html` | `README.md:218` | present at repo root |
+  | `SetRTC/SetRTC.ino` | `SmartTrap.ino:26-27` (see **D5**) | `SetRTC/SetRTC.ino` |
+
+  Two of these are more than cosmetic. `SetRTC/` has runtime consequences (see **D5**), and
+  the **missing `LICENSE` is the most serious item in this section**: every source header
+  asserts "Licensed under CC BY-NC-SA 4.0 … Attribution required. Non-commercial use only."
+  while the tree carries no license text. Should this repo be pushed public as-is, the code
+  is published with a license claim it doesn't substantiate — and absent a LICENSE, the
+  default is *no* grant, which contradicts the headers' own terms. Restore it before the
+  first push, not before the first release.
+
+  Note the original D2 sweep only checked README links, which is why `SetRTC` was missed; and
+  it checked them against the *rendered* prose rather than resolving each path, which is why
+  `LICENSE` and `SmartTrap_v1.0_Client.html` were missed. When restoring, resolve every local
+  link mechanically and grep **source comments** as well as Markdown.
+- **D5 · `SmartTrap.ino:26-27` promises a sketch this repo doesn't ship.** The v2.0 changelog
+  says SETTIME means "no more SetRTC sketch needed for routine time-setting, **though SetRTC
+  still works**" — but `SetRTC/` was never copied (see **D2**), so the reference dangles.
+
+  This matters beyond a broken cross-reference, and it compounds **F5**. `SETTIME` is in the
+  bonded-link command set, so setting the clock currently requires a working BLE pairing —
+  which, per **F1/M1**, does not happen at all today. Once F5 lands and `SETTIME` correctly
+  returns `ERROR:NoRTC` on a dead I²C bus, there is **no on-device way left to tell "DS3231
+  absent" apart from "DS3231 present but unset"** — that distinction only exists in
+  `SetRTC.ino`'s boot output, which prints `lostPower` state and probes the bus directly.
+  It is the bench fallback for exactly the failure F5 makes visible.
+
+  The sketch is still v2.0-compatible as written: it probes `0x27`/`0x3F` for the LCD and
+  falls back to serial-only when absent, which is the screen-less v2.0 hardware case.
+  **Fix:** restore `SetRTC/SetRTC.ino` from upstream, then correct its header comment — it
+  currently describes v1.9 behavior ("flash the main SmartTrap firmware, which only READS the
+  RTC and never overwrites it"), which is false for v2.0.
 - **D3 · Protocol doc §2 documents the broken 23-MTU fallback** (**F3**) as working.
 - **D4 · Protocol doc §3 documents a security model the firmware doesn't implement**
   (**F1**) — specifically the claim that read-only commands are allowed pre-bond, which is
@@ -749,7 +794,12 @@ Nothing else should start until there's a rollback point.
 2. Commit `backup/SmartTrap_v1.9.ino` alongside it — the last known-good field firmware.
 3. Add `docs/SmartTrap_v2.0_Audit.md` (this file).
 4. Confirm `mobile/.gitignore` covers `node_modules/`, `ios/`, `android/`, `.expo/`.
-5. Branch: `fix/v2.0-audit`.
+5. **D2/D5** — restore the partial copy from upstream (`Team-Insect-Net/SmartTrap`): the
+   `SetRTC/` sketch, then the README assets and v1.0 guides per the D2 table. Fix
+   `SetRTC.ino`'s v1.9-era header while doing it. Do this **as its own commit, after** step 1,
+   so the pre-audit tree stays an honest baseline. `SetRTC/` is a prerequisite for the **F5**
+   exit test in Phase 3 — restore it now so the bench check isn't blocked later.
+6. Branch: `fix/v2.0-audit`.
 
 ### Phase 1 — Make the app functional *(half a day)*
 
@@ -802,9 +852,11 @@ to this phase.
 | **M6**, **M7** — catch the rejections | `DashboardScreen.tsx`, `ScanScreen.tsx` |
 
 **Exit test:** pull the RTC and confirm `SETTIME` returns `ERROR:NoRTC` rather than
-poisoning every timestamp. Download two same-named frames from different event days and
-confirm both survive. Trigger a burst while browsing files and confirm the app gets
-`ERROR:Busy`, not silence.
+poisoning every timestamp — then flash `SetRTC` (restored in Phase 0, per **D5**) and confirm
+its boot output distinguishes "RTC not found" from "RTC present, `lostPower` true". That pair
+is the check: F5 makes the bad clock *refuse*, SetRTC tells you *why*. Download two same-named
+frames from different event days and confirm both survive. Trigger a burst while browsing
+files and confirm the app gets `ERROR:Busy`, not silence.
 
 ### Phase 4 — Power & polish *(half a day)*
 

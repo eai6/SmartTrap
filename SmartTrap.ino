@@ -24,7 +24,10 @@
  * [NEW] BLE command set: STATUS/DIAG/DETECTIONS/PING (open) and
  *       LIST/CD/GET/DELETE/RESET/SETTIME/WIFI/USB (bonded link).
  * [NEW] SETTIME writes the RTC (the app sets the clock — no more SetRTC sketch
- *       needed for routine time-setting, though SetRTC still works).
+ *       needed for routine time-setting). SetRTC/SetRTC.ino is kept as the
+ *       bench fallback: SETTIME needs a bonded BLE link, and it can't tell you
+ *       whether a failure means the DS3231 is missing or just unset. SetRTC
+ *       probes the bus and prints that. See its header.
  * [NEW] On-demand WiFi SoftAP + tiny HTTP server for FAST bulk image download
  *       (a 10-frame JPEG burst is painfully slow over BLE). Raised by WIFI:ON,
  *       torn down by WIFI:OFF, off by default to save power.
