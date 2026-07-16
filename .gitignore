@@ -1,2 +1,5 @@
 .DS_Store
 archives
+
+# Local Python venv for serial/bench tooling (pyserial). Not part of the firmware.
+.venv/

@@ -1,7 +1,7 @@
 # SmartTrap v2.0 — Code Audit & Remediation Plan
 
 **Audit date:** 2026-07-16
-**Scope:** `SmartTrap.ino` (1,399 lines), `mobile/` (React Native app, 9 source files),
+**Scope:** `SmartTrap_eai6.ino` (1,399 lines), `mobile/` (React Native app, 9 source files),
 `docs/SmartTrap_v2.0_BLE_Protocol.md`, `README.md`
 **Baseline:** working tree at time of audit — **no commits exist in this repository**
 **Method:** static review of both sides of the BLE contract, cross-checked against the
@@ -77,7 +77,7 @@ use · **MEDIUM** = fails under specific conditions · **LOW** = latent / qualit
 ---
 
 #### F20 · CRITICAL · The firmware boot-loops on contact — NimBLE 1.4.x is broken on ESP32 core ≥ 3.3.7
-`SmartTrap.ino:67` (the `#include`), `README.md:145` · *found 2026-07-16 by flashing real
+`SmartTrap_eai6.ino:67` (the `#include`), `README.md:145` · *found 2026-07-16 by flashing real
 hardware; **this supersedes F7, whose fix was backwards***
 
 **The device does not run. At all.** Not "the app can't get past the Dashboard" — the
@@ -149,7 +149,7 @@ until BLE initializes. See Phase 0.5.
 ---
 
 #### F1 · CRITICAL · Pairing is never triggered; every protected command fails
-`SmartTrap.ino:898-904`
+`SmartTrap_eai6.ino:898-904`
 
 The firmware configures bonding correctly — `setSecurityAuth(true, true, true)`,
 `setSecurityIOCap(BLE_HS_IO_DISPLAY_ONLY)`, `setSecurityPasskey(BLE_PASSKEY)` — and
@@ -200,7 +200,7 @@ way** — it currently describes a security model the code does not implement.
 ---
 
 #### F2 · CRITICAL · Heap allocation inside a critical section → deadlock
-`SmartTrap.ino:927-948`
+`SmartTrap_eai6.ino:927-948`
 
 `bleQueueCommand` runs on the NimBLE host task and assigns an Arduino `String` into the
 ring buffer while holding a `portMUX` spinlock with interrupts disabled:
@@ -253,7 +253,7 @@ That is exactly right. Only the allocation needs to go.
 ---
 
 #### F3 · HIGH · The 23-MTU fallback silently corrupts every download
-`SmartTrap.ino:1095-1097`
+`SmartTrap_eai6.ino:1095-1097`
 
 The chunk math is correct and then the clamp undoes it:
 
@@ -293,7 +293,7 @@ doing while this code is already open.
 ---
 
 #### F4 · MEDIUM · Long blocking operations + a 7-deep queue that drops silently
-`SmartTrap.ino:713-759`, `:930-933`, `:1101-1112`
+`SmartTrap_eai6.ino:713-759`, `:930-933`, `:1101-1112`
 
 `recordEvent()` blocks `loop()` for **~10.8 s** (10 frames × 1000 ms + warmup + tail), and
 `cmdGet` streams a whole file inside `loop()` with `delay(6)` per chunk. Neither
@@ -313,7 +313,7 @@ response is sufficient for v2.0.
 ---
 
 #### F5 · MEDIUM · `SETTIME` marks a nonexistent RTC as healthy
-`SmartTrap.ino:1153-1164`
+`SmartTrap_eai6.ino:1153-1164`
 
 ```cpp
 if (sscanf(iso.c_str(), "%d-%d-%d %d:%d:%d", &y, &mo, &d, &h, &mi, &s) == 6) {
@@ -354,7 +354,7 @@ with both applied, presence and validity are required on every path that sets th
 ---
 
 #### F6 · LOW · Unsanitized path in the HTTP file handler
-`SmartTrap.ino:1246-1254`
+`SmartTrap_eai6.ino:1246-1254`
 
 `httpHandleFile` passes `?path=` straight to `SD_MMC.open` with no normalization —
 `/file?path=/../../secret` reads anything on the card. Mitigated by WPA2 on the SoftAP and
@@ -365,7 +365,7 @@ prefix check (`path` must start with `/events`, `/logs`, or `/daily`, and must n
 ---
 
 #### F7 · LOW · NimBLE version pin will not compile on a fresh install
-`README.md:145`, `SmartTrap.ino:852-873`
+`README.md:145`, `SmartTrap_eai6.ino:852-873`
 
 The code uses NimBLE-Arduino **1.4.x** callback signatures (`onConnect(NimBLEServer*)`,
 `onAuthenticationComplete(ble_gap_conn_desc*)`). Library Manager now ships **2.x** by
@@ -407,7 +407,7 @@ contributor following the README gets compile errors.
 ---
 
 #### F8 · CRITICAL · USB Mass Storage races with the device's own filesystem writes
-`SmartTrap.ino:394-423`, `:1345`
+`SmartTrap_eai6.ino:394-423`, `:1345`
 
 `startUSBMassStorage()` sets `usbMscMode = true` — and that flag gates **only deep sleep**
 (`:1345`). Verified: those are its only three references in the file. Nothing disarms the IR
@@ -441,7 +441,7 @@ bool startUSBMassStorage() {
 ---
 
 #### F9 · CRITICAL · `sdMutex` is dead code — it protects nothing
-`SmartTrap.ino:197`, `:516`
+`SmartTrap_eai6.ino:197`, `:516`
 
 ```
 197: SemaphoreHandle_t sdMutex = NULL;
@@ -468,7 +468,7 @@ SD access *is* protected.
 ---
 
 #### F10 · HIGH · Count recovery reads the CSV one byte at a time, unbounded
-`SmartTrap.ino:526-544`
+`SmartTrap_eai6.ino:526-544`
 
 ```cpp
 while (file.available()) {
@@ -517,7 +517,7 @@ void restoreDetectionCount() {
 ---
 
 #### F11 · MEDIUM · Microphone is allocated but never enabled; `DIAG` reports `mic=OK`
-`SmartTrap.ino:589-608`, `:1027`
+`SmartTrap_eai6.ino:589-608`, `:1027`
 
 Verified: `i2s_channel_enable()` appears **zero times** in the file. No audio is ever
 captured — `recordEvent` passes `""` as the audio path (`:741`). Yet `micOK = true` and
@@ -533,7 +533,7 @@ read the channel. Either way, stop reporting `mic=OK` for a mic that captures no
 ---
 
 #### F12 · MEDIUM · `onMscRead` performs an FS operation on every sector read
-`SmartTrap.ino:384-386`
+`SmartTrap_eai6.ino:384-386`
 
 A pointless open/close of the FS root on every single READ10 — a large throughput hit on
 USB transfers *and* an FS operation issued from the TinyUSB task concurrently with `loop()`'s
@@ -542,7 +542,7 @@ FS operations (see **F8**). **Fix:** delete it.
 ---
 
 #### F13 · MEDIUM · MSC callbacks ignore `offset` and silently truncate
-`SmartTrap.ino:388-390`, `:397-399`
+`SmartTrap_eai6.ino:388-390`, `:397-399`
 
 `bufsize / sectorSize` truncates: if `bufsize < sectorSize` the loop body never executes and
 the function still returns `bufsize`, claiming success — while `onMscRead` leaves `buffer`
@@ -558,7 +558,7 @@ instead of reporting success.
 ---
 
 #### F14 · MEDIUM · `hasDetected` is read from the ISR but is not `volatile`
-`SmartTrap.ino:172` vs `:287`
+`SmartTrap_eai6.ino:172` vs `:287`
 
 ```
 169: volatile bool irTriggered = false;
@@ -576,7 +576,7 @@ on a compiler or optimization-level bump.
 ---
 
 #### F15 · LOW · No state survives deep sleep → duplicate daily photo, lost cooldown
-`SmartTrap.ino:191-192`
+`SmartTrap_eai6.ino:191-192`
 
 Verified: `RTC_DATA_ATTR` appears **zero times** in the file. `lastPhotoDayTaken` /
 `lastPhotoHourTaken` reset to `-1` on every boot, so a wake landing inside
@@ -590,7 +590,7 @@ implies is the intended deployment mode. **Fix:** `RTC_DATA_ATTR` on those four 
 ---
 
 #### F16 · LOW · `irLedOff()`'s `digitalWrite` is a verified no-op
-`SmartTrap.ino:310-311`
+`SmartTrap_eai6.ino:310-311`
 
 In core 3.3.10, `__digitalWrite` requires `perimanGetPinBus(pin, ESP32_BUS_TYPE_GPIO)` to be
 non-NULL, but `ledcDetach` → `perimanClearPinBus` leaves the pin with no registered bus.
@@ -604,7 +604,7 @@ which will break silently on a core upgrade.
 ---
 
 #### F17 · LOW · Daily-photo failure retries with no backoff for a full hour
-`SmartTrap.ino:807-812`
+`SmartTrap_eai6.ino:807-812`
 
 On capture failure the code resets `lastPhotoDayTaken`/`lastPhotoHourTaken` to `-1`, so
 `loop()` (10 ms cadence) retries every iteration until the hour rolls over — each attempt
@@ -614,7 +614,7 @@ an hour. **Fix:** an "attempted this hour" flag, or a retry counter with backoff
 ---
 
 #### F18 · LOW · `prepareSleep()` leaves the SD card powered
-`SmartTrap.ino:1309-1318`
+`SmartTrap_eai6.ino:1309-1318`
 
 No `SD_MMC.end()` before `esp_deep_sleep_start()`, so the card stays selected and drawing
 current — partly defeating the 14 µA figure in the README's power table. Not a corruption
@@ -623,7 +623,7 @@ risk (files are closed after each write). **Fix:** add `SD_MMC.end()` to `prepar
 ---
 
 #### F19 · MEDIUM · Boot marks an invalid clock healthy — the other half of F5
-`SmartTrap.ino:495-509` · *found 2026-07-16 while fixing F5; not in the original audit*
+`SmartTrap_eai6.ino:495-509` · *found 2026-07-16 while fixing F5; not in the original audit*
 
 F5 covered `SETTIME` faking `rtcOK`. The boot path has the mirror defect, and the code
 contradicts its own comment. The comment says the warning exists "so field timestamps aren't
@@ -904,7 +904,7 @@ Module target is why the partition default bites.
 repo root · *found 2026-07-16*
 
 Arduino requires the sketch folder to share the `.ino`'s name. This repo is
-`SmartTrap_eai6/` containing `SmartTrap.ino`, so opening it prompts to move the file into a
+`SmartTrap_eai6/` containing `SmartTrap_eai6.ino`, so opening it prompts to move the file into a
 new `SmartTrap/` folder — i.e. the IDE offers to restructure the user's git checkout.
 `arduino-cli` refuses outright:
 
@@ -912,13 +912,27 @@ new `SmartTrap/` folder — i.e. the IDE offers to restructure the user's git ch
 Can't open sketch: main file missing from sketch: .../SmartTrap_eai6/SmartTrap_eai6.ino
 ```
 
-Upstream doesn't have this problem (`SmartTrap/` + `SmartTrap.ino` match) — it arrived with
+Upstream doesn't have this problem (`SmartTrap/` + `SmartTrap_eai6.ino` match) — it arrived with
 the fork's directory name, and is a symptom of the same partial copy as **D2**.
 
 **Fix options:** (a) move the firmware into a `SmartTrap/` subfolder — matches upstream's
 layout, and `SetRTC/` already sets that precedent; (b) rename the checkout directory; or
 (c) document the build via `arduino-cli` with an explicit sketch path. (a) is cleanest and
 survives cloning under any directory name.
+
+**Status: FIXED** *(2026-07-16, by the maintainer)* — resolved a fourth way: the sketch was
+renamed `SmartTrap.ino` → **`SmartTrap_eai6.ino`** to match the existing folder. Arduino IDE
+and `arduino-cli` now open the repo directly, which is what matters; builds and flashes no
+longer need an out-of-tree copy. Git recorded it as a true rename (`R100`), so history
+follows the file. All 31 stale `SmartTrap.ino` references across the audit, README, and
+`SetRTC.ino` were updated to match.
+
+**One tradeoff to be aware of, not a defect:** the sketch name now diverges from upstream
+(`Team-Insect-Net/SmartTrap` ships `SmartTrap.ino`). Git will not automatically pair the two
+files when diffing or merging against upstream — you'll need `--find-renames` (usually
+automatic) or an explicit path mapping. If tracking upstream matters later, option (a) above
+achieves the same result while keeping the upstream filename. Revisit only if that becomes
+painful.
 
 ---
 
@@ -945,7 +959,7 @@ survives cloning under any directory name.
   | `docs/SmartTrap_v1.0_Hardware_Guide.md` | `README.md` | `docs/` |
   | `docs/SmartTrap_v1.0_Quick_Reference.md` | `README.md` | `docs/` |
   | `SmartTrap_v1.0_Client.html` | `README.md:218` | present at repo root |
-  | `SetRTC/SetRTC.ino` | `SmartTrap.ino:26-27` (see **D5**) | `SetRTC/SetRTC.ino` |
+  | `SetRTC/SetRTC.ino` | `SmartTrap_eai6.ino:26-27` (see **D5**) | `SetRTC/SetRTC.ino` |
 
   Two of these are more than cosmetic. `SetRTC/` has runtime consequences (see **D5**), and
   the **missing `LICENSE` is the most serious item in this section**: every source header
@@ -959,7 +973,7 @@ survives cloning under any directory name.
   it checked them against the *rendered* prose rather than resolving each path, which is why
   `LICENSE` and `SmartTrap_v1.0_Client.html` were missed. When restoring, resolve every local
   link mechanically and grep **source comments** as well as Markdown.
-- **D5 · `SmartTrap.ino:26-27` promises a sketch this repo doesn't ship.** The v2.0 changelog
+- **D5 · `SmartTrap_eai6.ino:26-27` promises a sketch this repo doesn't ship.** The v2.0 changelog
   says SETTIME means "no more SetRTC sketch needed for routine time-setting, **though SetRTC
   still works**" — but `SetRTC/` was never copied (see **D2**), so the reference dangles.
 
@@ -1069,9 +1083,9 @@ it does not. Nothing downstream is testable until this is done — the Phase 1 e
 
 | Fix | Where | Note |
 |-----|-------|------|
-| **F20** — resolve the NimBLE/core incompatibility | `SmartTrap.ino:67`, `README.md:145` | **Decide (a) or (b) first** — see the finding. (b) = port to NimBLE 2.x, and should be merged with **F1**'s fix since both rewrite the same callbacks. |
+| **F20** — resolve the NimBLE/core incompatibility | `SmartTrap_eai6.ino:67`, `README.md:145` | **Decide (a) or (b) first** — see the finding. (b) = port to NimBLE 2.x, and should be merged with **F1**'s fix since both rewrite the same callbacks. |
 | **F21** — README build settings don't produce a working build | `README.md:134-138` | The partition scheme is unspecified, so the board default is used and the link fails at **106%** of app space. One line. |
-| **F22** — sketch folder name ≠ sketch name | repo root | Arduino cannot open the sketch from a checkout without relocating the file. |
+| ~~**F22** — sketch folder name ≠ sketch name~~ | ~~repo root~~ | **done 2026-07-16** — renamed to `SmartTrap_eai6.ino`; the repo now builds and flashes in place. |
 | ~~**F7**~~ | — | **Do not apply.** Superseded by F20; its guard is a no-op and its direction is backwards. |
 
 **Exit test:** flash, open the serial monitor, and watch it *keep running* — banner, `[RTC]`,
@@ -1086,10 +1100,10 @@ The "app is dead" trio. After this the happy path works end-to-end.
 
 | Fix | Where | Note |
 |-----|-------|------|
-| **F1** — add `WRITE_ENC` / `READ_ENC` | `SmartTrap.ino:898-904` | Triggers the passkey prompt. Decide the pre-bond `STATUS` question here. |
+| **F1** — add `WRITE_ENC` / `READ_ENC` | `SmartTrap_eai6.ino:898-904` | Triggers the passkey prompt. Decide the pre-bond `STATUS` question here. |
 | **M3** — `neverForLocation`, drop `ACCESS_FINE_LOCATION` | `mobile/app.json` | Requires a rebuild, not just a reload. |
 | **M2** — handle `case 'error'`, reject `dl`, add watchdog | `useTrap.tsx`, `TrapClient.ts` | Do this **with** F1 — it's what turns the next failure into a message instead of a spinner. |
-| **F7** — pin NimBLE 1.4.x + `#error` guard | `README.md`, `SmartTrap.ino` | Do first; otherwise the build fails before anything else can be tested. |
+| **F7** — pin NimBLE 1.4.x + `#error` guard | `README.md`, `SmartTrap_eai6.ino` | Do first; otherwise the build fails before anything else can be tested. |
 | **M9** — add `expo-dev-client` | `mobile/package.json` | Needed to run the app at all. |
 
 **Exit test:** flash → app scans → finds `SmartTrap_001` on **both** an Android 13 device and
@@ -1101,7 +1115,7 @@ file and confirm an *error message* appears rather than a hung spinner.
 
 | Fix | Where |
 |-----|-------|
-| **F8** — make MSC exclusive; disarm IR; gate FS writes | `SmartTrap.ino:394-423` |
+| **F8** — make MSC exclusive; disarm IR; gate FS writes | `SmartTrap_eai6.ino:394-423` |
 | **F9** — delete `sdMutex`; document the single-task invariant | `:197`, `:516` |
 | **F2** — fixed `char` ring buffer; no heap in the critical section | `:927-948` |
 | **F3** — fix the chunk floor (**and consider base64**) | `:1095-1097` |

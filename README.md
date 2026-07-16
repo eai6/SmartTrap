@@ -184,7 +184,7 @@ Install via `Sketch → Include Library → Manage Libraries`:
    ```
 
 2. **Open the firmware**
-   - Open `SmartTrap.ino` in Arduino IDE
+   - Open `SmartTrap_eai6.ino` in Arduino IDE
 
 3. **Configure settings** (optional)
    ```cpp

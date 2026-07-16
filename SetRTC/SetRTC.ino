@@ -8,7 +8,7 @@
  *  WHEN DO YOU NEED THIS? (v2.0 changed the answer)
  *  ------------------------------------------------
  *  For ROUTINE time-setting: you don't. v2.0 firmware writes the RTC itself
- *  from the phone app's SETTIME command (cmdSetTime in SmartTrap.ino). Under
+ *  from the phone app's SETTIME command (cmdSetTime in SmartTrap_eai6.ino). Under
  *  v1.9 and earlier the main firmware only ever READ the RTC, which is why
  *  this sketch existed — that is no longer true, so ignore any older comment
  *  saying the firmware "never overwrites" the clock.
