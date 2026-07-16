@@ -9,8 +9,15 @@
 #   ./tools/trap.sh boot      reset the board and capture a clean boot
 #   ./tools/trap.sh setrtc    build + flash the standalone SetRTC sketch
 #
-# Requires: Arduino IDE 2.x (for its bundled arduino-cli), and for `boot`,
-# a local venv with pyserial:   python3 -m venv .venv && .venv/bin/pip install pyserial
+# Requires: Arduino IDE 2.x (for its bundled arduino-cli), and for `boot`, a local
+# venv with pyserial. Create it with an ABSOLUTE python path:
+#
+#   $(pyenv which python3) -m venv .venv && .venv/bin/pip install pyserial
+#
+# Do NOT use a bare `python3 -m venv .venv` from a shell that already has .venv
+# activated — python3 then resolves to the venv's own interpreter, which
+# bootstraps a venv with no pip in it ("no such file or directory: .venv/bin/pip").
+# If that happens: deactivate, rm -rf .venv, and redo it with an absolute path.
 #
 # NOTE: close the IDE's Serial Monitor before flashing — it holds the port and
 # the upload fails with "Resource busy".
@@ -50,9 +57,11 @@ case "${1:-}" in
   mon)    P="$(port)"
           "$CLI" --config-file "$CFG" monitor -p "$P" --config baudrate=115200 ;;
   boot)   P="$(port)"; busy_check "$P"
-          [ -x "$REPO/.venv/bin/python" ] || {
-              echo "Need a venv with pyserial:" >&2
-              echo "  python3 -m venv .venv && .venv/bin/pip install pyserial" >&2; exit 1; }
+          "$REPO/.venv/bin/python" -c "import serial" 2>/dev/null || {
+              echo "boot needs .venv with pyserial. Create it with an absolute python path:" >&2
+              echo "  \$(pyenv which python3) -m venv .venv && .venv/bin/pip install pyserial" >&2
+              echo "(a bare 'python3 -m venv' from an activated shell yields a pip-less venv)" >&2
+              exit 1; }
           "$REPO/.venv/bin/python" - "$P" "${2:-12}" <<'PY'
 import serial, sys, time
 port, secs = sys.argv[1], float(sys.argv[2])
