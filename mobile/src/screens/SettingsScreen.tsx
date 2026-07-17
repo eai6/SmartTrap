@@ -42,10 +42,10 @@ export default function SettingsScreen() {
     usbMode()
       .then(() =>
         Alert.alert(
-          'USB drive mode requested',
-          'Plug the trap into a computer to copy files over USB.\n\n' +
-            'Eject the drive before unplugging, and avoid triggering the beam while copying — ' +
-            'the trap keeps recording while mounted (F8).',
+          'USB drive mode',
+          'Detection is now STOPPED — the trap will not count moths until this ends.\n\n' +
+            'Plug into a computer and copy the files. Eject the drive when done and the trap ' +
+            'reboots itself back into detection; if you just unplug, it recovers after 5 minutes.',
         ),
       )
       .catch((e) => Alert.alert('Failed', e?.message ?? 'Could not start USB mode'));
@@ -77,7 +77,8 @@ export default function SettingsScreen() {
           Bluetooth download is disabled until it can be trusted to transfer a file intact.
         </Text>
         <Text style={styles.warn}>
-          The trap keeps detecting while mounted. Copy when moths aren't flying, and eject before unplugging.
+          Detection stops while the card is mounted — the trap can't safely write to a card a computer is holding. It
+          resumes automatically on eject, or 5 minutes after the host goes quiet.
         </Text>
         <Button title="Start USB drive mode" variant="secondary" onPress={onUsb} />
       </Card>

@@ -46,6 +46,9 @@ export interface TrapStatus {
   /** Seconds left in the post-detection cooldown, during which the ISR ignores
    *  beam breaks. Carried on STATUS so an app connecting mid-cooldown isn't blind. */
   cooldown?: number;
+  /** USB mass-storage mode: a host owns the SD card and detection is STOPPED (F8).
+   *  The trap reboots itself back into detection on eject or after an idle timeout. */
+  usbMode?: boolean;
 }
 
 export interface TrapDiag {
@@ -147,6 +150,7 @@ export function parseLine(line: string): TrapMessage {
         detections: m.det != null ? parseInt(m.det, 10) : undefined,
         recording: m.rec != null ? m.rec === '1' : undefined,
         cooldown: m.cool != null ? parseInt(m.cool, 10) : undefined,
+        usbMode: m.usb != null ? m.usb === '1' : undefined,
       },
     };
   }

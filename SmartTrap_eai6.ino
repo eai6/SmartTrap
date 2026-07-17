@@ -198,6 +198,21 @@
 // and the cooldown stops doing anything at all.
 #define POST_DETECTION_COOLDOWN_MS  15000
 
+// ── USB mass-storage offload (F8) ────────────────────────────────────────────
+// USB MSC is EXCLUSIVE: while the host holds the card, the trap must not write to
+// it. The host writes RAW SECTORS and bypasses FATFS entirely, so both sides cache
+// FAT and directory state independently — a burst mid-copy cross-links clusters or
+// leaves the card unmountable. Detection therefore STOPS for the duration.
+//
+// Which means MSC needs a way OUT, or plugging in a cable turns a trap into a brick
+// until somebody drives back out to power-cycle it. Two exits, both automatic:
+//   - host ejects       -> reboot into detection mode (the clean path)
+//   - host goes idle    -> reboot anyway (covers a yanked cable, a crashed laptop,
+//                          or an operator who simply walked away)
+// Idle means no READ10/WRITE10 at all; a real copy keeps the card busy continuously,
+// so this cannot fire mid-transfer.
+#define USB_MSC_IDLE_TIMEOUT_MS  300000   // 5 min with no host I/O
+
 // ── Power Saving ─────────────────────────────────────────────────────────────
 #define ENABLE_SCHEDULED_SLEEP  false
 #define ACTIVE_START_HOUR       20
@@ -260,6 +275,12 @@ int lastPhotoHourTaken = -1;
 
 USBMSC msc;
 bool usbMscMode = false;
+// Written from the TinyUSB task, read from loop() — volatile, and 32-bit so the
+// read is atomic on this core.
+volatile unsigned long lastMscActivity = 0;
+// Set from the MSC callback, acted on in loop(): ESP.restart() from inside a USB
+// callback would tear down the stack that is currently calling us.
+volatile bool mscEjected = false;
 
 SemaphoreHandle_t sdMutex = NULL;
 
@@ -365,7 +386,8 @@ void dbgLcdStatus() {
     //   D:65  BLK  adv
     char state[8];
     unsigned long cool = cooldownRemainingS();
-    if (isRecording)          snprintf(state, sizeof(state), "REC ");
+    if (usbMscMode)           snprintf(state, sizeof(state), "USB ");   // F8: not detecting
+    else if (isRecording)     snprintf(state, sizeof(state), "REC ");
     else if (cool > 0)        snprintf(state, sizeof(state), "C:%-2lu", cool);
     else if (beamBlockedWarning) snprintf(state, sizeof(state), "BLK ");
     else                      snprintf(state, sizeof(state), "OK  ");
@@ -539,7 +561,7 @@ void checkBeamHealth() {
 }
 
 void logBeamWarning(String event) {
-    if (!sdOK) return;
+    if (!sdOK || usbMscMode) return;   // F8: never write under a mounted host
     String logPath = "/logs/beam_health.csv";
     bool newFile = !SD_MMC.exists(logPath);
     File logFile = SD_MMC.open(logPath, FILE_APPEND);
@@ -556,12 +578,16 @@ void logBeamWarning(String event) {
 // USB MASS STORAGE
 // ============================================================================
 
+// Runs on the TinyUSB task, NOT loop(). Touch nothing here that loop() also touches.
 static int32_t onMscRead(uint32_t lba, uint32_t offset, void* buffer, uint32_t bufsize) {
+    lastMscActivity = millis();     // the host is alive; hold off the idle reboot
     uint32_t sectorSize = SD_MMC.sectorSize();
     if (sectorSize == 0) return -1;
-    File file = SD_MMC.open("/");
-    if (!file) return -1;
-    file.close();
+    // F12: an open/close of the FS root used to sit here, on EVERY READ10. It threw
+    // away USB throughput, and — the reason it goes with F8 rather than after it —
+    // it issued an FS operation from this task against the very filesystem loop()
+    // was using. Raw sector access is the whole point of MSC; the probe proved
+    // nothing and was itself part of the race.
     uint8_t* buf = (uint8_t*)buffer;
     for (uint32_t i = 0; i < bufsize / sectorSize; i++) {
         if (!SD_MMC.readRAW((uint8_t*)(buf + i * sectorSize), lba + i)) return -1;
@@ -570,6 +596,7 @@ static int32_t onMscRead(uint32_t lba, uint32_t offset, void* buffer, uint32_t b
 }
 
 static int32_t onMscWrite(uint32_t lba, uint32_t offset, uint8_t* buffer, uint32_t bufsize) {
+    lastMscActivity = millis();
     uint32_t sectorSize = SD_MMC.sectorSize();
     if (sectorSize == 0) return -1;
     for (uint32_t i = 0; i < bufsize / sectorSize; i++) {
@@ -579,13 +606,51 @@ static int32_t onMscWrite(uint32_t lba, uint32_t offset, uint8_t* buffer, uint32
 }
 
 static bool onMscStartStop(uint8_t power_condition, bool start, bool load_eject) {
+    lastMscActivity = millis();
+    // The host's "eject" / "safely remove". It means the host has flushed its cache
+    // and let go of the card — the one moment we know it is safe to take it back.
+    if (load_eject && !start) {
+        mscEjected = true;          // loop() reboots; restarting from here would
+    }                               // pull the stack out from under this call
     return true;
 }
 
 bool startUSBMassStorage() {
     if (!sdOK) { Serial.println("[USB MSC] SD card not available"); return false; }
+    if (usbMscMode) return true;                 // idempotent: a second USB is a no-op
+
+    // ── F8: become exclusive BEFORE the host can touch a sector ──────────────
+    // Order is the fix. Set the flag first so loop() starts nothing new, THEN
+    // silence the beam, THEN drain anything already in flight. Reversed, a moth
+    // arriving between the disable and the flag still gets a burst written under
+    // the host's feet.
+    usbMscMode = true;
+    irInterruptDisable();
+    irLedOff();
+
+    // Belt and braces. Today this cannot spin: processBLECommands() (our caller)
+    // and recordEvent() both run on the loop task, so isRecording is false here by
+    // construction — that is the single-task invariant F9 relies on. It is written
+    // out because F4 proposes moving the burst to its own task, and on that day this
+    // becomes load-bearing rather than decorative. Bounded so a wedged flag can
+    // never hang the command.
+    unsigned long waitStart = millis();
+    while (isRecording && millis() - waitStart < 15000) delay(10);
+    if (isRecording) {
+        Serial.println("[USB] *** recording did not finish — refusing MSC to protect the card ***");
+        usbMscMode = false;
+        irInterruptEnable();
+        irLedOn();
+        return false;
+    }
+
+    Serial.println("[USB] Detection STOPPED — the host owns the card until eject/idle");
+    dbgLcd("USB DRIVE MODE", "NOT detecting");
+
     uint32_t sectorCount = SD_MMC.totalBytes() / SD_MMC.sectorSize();
     uint32_t sectorSize = SD_MMC.sectorSize();
+    lastMscActivity = millis();
+    mscEjected = false;
     msc.vendorID("SmartTrap");
     msc.productID("SD Card");
     msc.productRevision("1.0");
@@ -595,8 +660,8 @@ bool startUSBMassStorage() {
     msc.mediaPresent(true);
     msc.begin(sectorCount, sectorSize);
     USB.begin();
-    usbMscMode = true;
-    Serial.println("[USB] USB Mass Storage started");
+    Serial.printf("[USB] Mass Storage started — auto-reboot on eject, or after %lus idle\n",
+                  (unsigned long)(USB_MSC_IDLE_TIMEOUT_MS / 1000));
     return true;
 }
 
@@ -919,6 +984,10 @@ int captureJPEGBurst(String eventDir, String timestamp) {
 
 void recordEvent() {
     if (!sdOK) { Serial.println("[REC] SD card not available"); return; }
+    // F8, defence in depth. loop() already returns before reaching us in MSC mode,
+    // so this is unreachable today — it is here because "the caller checks" is
+    // exactly the assumption that rots, and the cost of it being wrong is the card.
+    if (usbMscMode) { Serial.println("[REC] refused: USB host owns the card"); return; }
 
     isRecording = true;
     irInterruptDisable();
@@ -983,7 +1052,7 @@ void recordEvent() {
 }
 
 void logDetection(String eventDir, String timestamp, String audioPath, int frameCount) {
-    if (!sdOK) return;
+    if (!sdOK || usbMscMode) return;   // F8: never write under a mounted host
     String logPath = "/logs/detections.csv";
     bool newFile = !SD_MMC.exists(logPath);
     File logFile = SD_MMC.open(logPath, FILE_APPEND);
@@ -1004,7 +1073,7 @@ void logDetection(String eventDir, String timestamp, String audioPath, int frame
 // ============================================================================
 
 void checkAndTakeDailyPhoto() {
-    if (!rtcOK || !cameraOK || !sdOK) return;
+    if (!rtcOK || !cameraOK || !sdOK || usbMscMode) return;   // F8
     if (isRecording) return;
 
     DateTime now = rtc.now();
@@ -1054,7 +1123,7 @@ void checkAndTakeDailyPhoto() {
 }
 
 void logDailyPhoto(String path, DateTime now) {
-    if (!sdOK) return;
+    if (!sdOK || usbMscMode) return;   // F8: never write under a mounted host
     String logPath = "/logs/daily_photos.csv";
     bool newFile = !SD_MMC.exists(logPath);
     File f = SD_MMC.open(logPath, FILE_APPEND);
@@ -1224,6 +1293,17 @@ void handleCommand(const String& raw) {
     if (cmd == "DETECTIONS")  { bleSend("DETECTIONS:" + String(detectionCount)); return; }
     if (cmd == "PING")        { bleSend("PONG"); return; }
 
+    // ── F8: the host owns the card — refuse anything that writes to it ──
+    // BLE deliberately stays up in MSC mode so the operator can still see status,
+    // which leaves the destructive commands reachable while a host has the volume
+    // mounted. RESET rewrites the FAT via removePathRecursive; DELETE unlinks. Both
+    // are exactly the "two writers, two caches" collision F8 is about — and RESET
+    // while mounted would be the most expensive way to discover that.
+    if (usbMscMode && (cmd == "RESET" || cmd.startsWith("DELETE:"))) {
+        bleSend("ERROR:UsbBusy");
+        return;
+    }
+
     // ── legacy plaintext auth (old web client) ──
     if (cmd.startsWith("AUTH:")) {
         legacyAuthed = (cmd.substring(5) == AUTH_PASSWORD);
@@ -1281,7 +1361,11 @@ void cmdStatus() {
                // An app that connects mid-cooldown has no EVENT to learn from, and
                // a blind trap must not look like an idle one.
                ",rec=" + String(isRecording ? "1" : "0") +
-               ",cool=" + String(cooldownRemainingS());
+               ",cool=" + String(cooldownRemainingS()) +
+               // F8: usb=1 means detection is STOPPED while the host holds the card.
+               // The single most important thing to say about a trap that isn't
+               // counting, and the operator cannot see the cable from the app.
+               ",usb=" + String(usbMscMode ? "1" : "0");
     bleSend(s);
 }
 
@@ -1671,6 +1755,33 @@ void setActiveMode(bool active) {
 
 void loop() {
     checkScheduleAndSleep();
+
+    // ── F8: while the host owns the card, the trap does not detect ───────────
+    // Not "detects carefully" — does not detect. The host writes raw sectors and
+    // bypasses FATFS, so there is no interleaving that is safe. BLE stays up so the
+    // operator can still see status and talk to the trap.
+    if (usbMscMode) {
+        // The way back. A cable must not be able to permanently disarm a trap: an
+        // eject says the host is done, and idle covers every way it never says so —
+        // yanked cable, dead laptop, operator walked off. Either way we come back as
+        // a trap rather than sitting on a pole pretending to be a disk.
+        bool idle = (millis() - lastMscActivity) > USB_MSC_IDLE_TIMEOUT_MS;
+        if (mscEjected || idle) {
+            Serial.printf("[USB] host %s — rebooting into detection mode\n",
+                          mscEjected ? "ejected" : "idle");
+            dbgLcd("USB done", "rebooting...");
+            delay(300);             // let the line flush and the host see the detach
+            ESP.restart();          // clean slate; no half-torn-down MSC state
+        }
+        processBLECommands();
+        static unsigned long lastUsbLcd = 0;
+        if (millis() - lastUsbLcd >= 1000) {
+            lastUsbLcd = millis();
+            dbgLcdStatus();
+        }
+        delay(10);
+        return;                     // no detection, no FS writes, no daily photo
+    }
 
     if (isWithinActiveHours()) {
         if (irTriggered && !isRecording) {

@@ -522,6 +522,59 @@ bool startUSBMassStorage() {
 …and guard the write paths (`recordEvent`, `logDetection`, `logBeamWarning`,
 `checkAndTakeDailyPhoto`) with `if (usbMscMode) return;`.
 
+**Status: FIXED** *(2026-07-16)* — MSC is now exclusive, and the fix goes past what this
+finding asked for, because what it asked for is not deployable.
+
+**"MSC until reboot" is wrong for a field device.** The suggested fix above makes the card
+safe and leaves the trap bricked: plug in a cable, walk away, and it sits on a pole
+pretending to be a disk until somebody drives back out to power-cycle it. A cable must not be
+able to permanently disarm a trap. The same objection kills the mitigation this audit reached
+for first — *"copy when the beam isn't being triggered"* — which is a procedure, not an
+engineering answer, and cannot be honoured in a maize field by the very thing the trap exists
+to detect. **Both were rejected by the maintainer, correctly.**
+
+Applied:
+- **Exclusive by construction.** `startUSBMassStorage()` sets `usbMscMode` **first**, then
+  `irInterruptDisable()` + `irLedOff()`, then drains any in-flight burst — *order is the fix*.
+  Reversed, a moth arriving between the disable and the flag still gets a burst written under
+  the host's feet. `loop()` returns early in MSC mode: no detection, no FS writes, no daily
+  photo. The drain is bounded (15 s) and refuses MSC rather than hanging; it cannot spin today
+  (single-task invariant, **F9**) but becomes load-bearing the day **F4** moves the burst to
+  its own task.
+- **Defence in depth.** `recordEvent`, `logDetection`, `logBeamWarning`, `logDailyPhoto`,
+  `checkAndTakeDailyPhoto` each refuse independently. "The caller checks" is the assumption
+  that rots, and the cost here is the card.
+- **A hole this finding missed.** BLE deliberately stays up in MSC mode, which left `RESET`
+  (rewrites the FAT via `removePathRecursive`) and `DELETE` reachable while a host held the
+  volume — the same two-writers collision, triggerable from the app. Both now return
+  `ERROR:UsbBusy`.
+- **Two automatic exits**, which is what makes it field-safe: host **ejects** → reboot into
+  detection; host **idle** 5 min (no READ10/WRITE10 at all) → reboot anyway, covering a yanked
+  cable, a dead laptop, or an operator who simply left. A real copy keeps the card busy
+  continuously, so idle cannot fire mid-transfer. `ESP.restart()` is deferred to `loop()` via
+  a flag — restarting from inside the USB callback would tear down the stack mid-call.
+- **Visible, not inferred.** LCD shows `USB`; `STATUS` carries `usb=1`; the Dashboard says
+  "USB drive mode — not detecting" and explains the recovery. An operator cannot see the cable
+  from the app.
+- **F12 folded in** — the per-sector open/close of the FS root was itself an FS operation
+  issued from the TinyUSB task against the filesystem `loop()` was using. It belonged to this
+  race, not to a later throughput pass.
+
+**Verified on hardware** *(XIAO ESP32S3, macOS host, Android 13 app)*. App → USB drive mode →
+CDC drops, `/dev/disk5` (15.9 GB FAT32) mounts → **eject** → the trap **rebooted itself**:
+`up 0h1m` on the Dashboard within a minute of the eject, detections resumed (76 → 77), all
+components OK, IR armed. The eject path is real, not theoretical.
+
+**Known wrinkle — USB CDC does not re-enumerate after the MSC→restart cycle.** The board is
+alive and detecting (BLE proves it), but the serial port does not return without a physical
+replug; the host never sees a detach/attach. **No field impact** (there is no host on a pole)
+and no effect on the fix; it costs a replug on the bench after testing USB mode. Not chased.
+
+**Not verified:** the core guarantee itself — a beam break *during* MSC being refused — needs
+someone to break the beam while mounted and confirm the count does not move. Nor is the 5-min
+idle timeout exercised (only the eject path was). Both are bench checks, and the exclusivity
+argument above rests on the code and the early-return, not on an observation.
+
 ---
 
 #### F9 · CRITICAL · `sdMutex` is dead code — it protects nothing

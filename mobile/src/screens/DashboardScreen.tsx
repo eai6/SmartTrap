@@ -89,10 +89,19 @@ export default function DashboardScreen() {
           </Text>
         ) : null}
 
-        {/* A trap mid-burst or in cooldown is BLIND — the ISR drops beam breaks
-            without counting them. Saying so is the difference between "it's broken"
-            and "it's busy", which is the whole reason this exists. */}
-        {recording ? (
+        {/* A trap mid-burst, in cooldown, or in USB mode is BLIND — the ISR drops
+            beam breaks without counting them. Saying so is the difference between
+            "it's broken" and "it's busy", which is the whole reason this exists.
+            USB outranks the rest: it lasts minutes, not seconds. */}
+        {status.usbMode ? (
+          <View style={[styles.stateBox, { borderColor: theme.warn }]}>
+            <Text style={[styles.stateText, { color: theme.warn }]}>🔌 USB drive mode — not detecting</Text>
+            <Text style={styles.stateHint}>
+              A computer has the SD card. Detection is stopped so the card can't be corrupted. The trap reboots itself
+              back into detection when you eject it, or after 5 minutes idle.
+            </Text>
+          </View>
+        ) : recording ? (
           <View style={[styles.stateBox, { borderColor: theme.accent }]}>
             <Text style={[styles.stateText, { color: theme.accent }]}>🔴 Recording burst…</Text>
             <Text style={styles.stateHint}>Capturing 10 frames (~11s). Beam breaks aren't counted right now.</Text>
