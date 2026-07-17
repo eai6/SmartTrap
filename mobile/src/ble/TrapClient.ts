@@ -22,6 +22,21 @@ type MessageListener = (msg: TrapMessage) => void;
 type DeviceListener = (device: Device) => void;
 type ScanErrorListener = (error: Error) => void;
 
+/**
+ * Reject a download if no DATA: chunk arrives for this long.
+ *
+ * NOT the ~10s the audit suggested (M2). cmdGet streams from loop(), and
+ * recordEvent() blocks loop() for JPEG_BURST_COUNT(10) * JPEG_BURST_INTERVAL_MS(1000)
+ * + 300ms warmup + 500ms tail = ~10.8s (see F4). A GET issued while a burst is
+ * recording sits in the queue for that whole window, so a 10s watchdog would abort
+ * a perfectly healthy download every time a moth trips the beam at the wrong moment
+ * — turning a rare hang into a routine failure. 20s clears the known blocking
+ * window with margin.
+ *
+ * If F4's burst ever moves off loop(), this can come back down.
+ */
+const DOWNLOAD_STALL_MS = 20000;
+
 export interface DownloadResult {
   name: string;
   bytes: Uint8Array;
@@ -43,6 +58,7 @@ export class TrapClient {
     resolve: (r: DownloadResult) => void;
     reject: (e: Error) => void;
   } | null = null;
+  private dlTimer: ReturnType<typeof setTimeout> | null = null;
 
   // -- lifecycle -----------------------------------------------------------
 
@@ -52,11 +68,21 @@ export class TrapClient {
   }
 
   private emit(msg: TrapMessage) {
+    // An ERROR: while a download is in flight is terminal for it — this is the M2
+    // wedge. The protocol has no correlation IDs, so an error can't be tied to the
+    // command that caused it; the download is attributed because it's the only
+    // in-flight request that can hang forever. Consumed here rather than forwarded,
+    // so FilesScreen's catch reports it once instead of twice.
+    if (msg.kind === 'error' && this.dl) {
+      this.failDownload(new Error(msg.reason));
+      return;
+    }
     // Intercept file-transfer frames for the active download.
     if (this.dl) {
       if (msg.kind === 'fileStart') {
         this.dl.size = msg.size;
         this.dl.name = msg.name;
+        this.armDlWatchdog();
         return;
       }
       if (msg.kind === 'fileData') {
@@ -64,6 +90,7 @@ export class TrapClient {
         this.dl.chunks.push(bytes);
         this.dl.received += bytes.length;
         this.dl.onProgress?.(this.dl.received, this.dl.size);
+        this.armDlWatchdog();
         return;
       }
       if (msg.kind === 'fileEnd') {
@@ -71,13 +98,35 @@ export class TrapClient {
         return;
       }
       if (msg.kind === 'cancelled') {
-        const dl = this.dl;
-        this.dl = null;
-        dl.reject(new Error('Download cancelled'));
+        this.failDownload(new Error('Download cancelled'));
         return;
       }
     }
     for (const fn of this.listeners) fn(msg);
+  }
+
+  /** (Re)start the stall timer. Every frame that means progress resets it. */
+  private armDlWatchdog() {
+    if (this.dlTimer) clearTimeout(this.dlTimer);
+    this.dlTimer = setTimeout(() => {
+      this.failDownload(
+        new Error(`Trap stopped sending data (no response for ${DOWNLOAD_STALL_MS / 1000}s)`),
+      );
+    }, DOWNLOAD_STALL_MS);
+  }
+
+  private clearDlWatchdog() {
+    if (this.dlTimer) clearTimeout(this.dlTimer);
+    this.dlTimer = null;
+  }
+
+  /** Single exit for every failed download: clear the timer, drop dl, reject once. */
+  private failDownload(err: Error) {
+    this.clearDlWatchdog();
+    const dl = this.dl;
+    if (!dl) return;
+    this.dl = null;
+    dl.reject(err);
   }
 
   async waitUntilPoweredOn(timeoutMs = 8000): Promise<boolean> {
@@ -132,6 +181,9 @@ export class TrapClient {
       this.notifySub?.remove();
       this.notifySub = null;
       this.device = null;
+      // M10: a mid-transfer drop used to hang the promise forever — no frame is
+      // ever coming, so don't make the watchdog wait it out.
+      this.failDownload(new Error('Trap disconnected during download'));
       onDisconnect?.();
     });
 
@@ -192,9 +244,12 @@ export class TrapClient {
     if (this.dl) return Promise.reject(new Error('A download is already in progress'));
     return new Promise<DownloadResult>((resolve, reject) => {
       this.dl = { name: '', size: 0, chunks: [], received: 0, onProgress, resolve, reject };
+      // Armed before the write lands: a GET can be silently dropped by the
+      // firmware's queue on overflow (F4), in which case no frame ever arrives and
+      // this timer is the only thing that ends the wait.
+      this.armDlWatchdog();
       this.send(getCommand).catch((e) => {
-        this.dl = null;
-        reject(e);
+        this.failDownload(e instanceof Error ? e : new Error(String(e)));
       });
     });
   }
@@ -204,10 +259,24 @@ export class TrapClient {
   }
 
   private finishDownload() {
+    this.clearDlWatchdog();
     const dl = this.dl;
     if (!dl) return;
     this.dl = null;
     const total = dl.chunks.reduce((n, c) => n + c.length, 0);
+
+    // FILE_START advertises the size; FILE_END only means the firmware stopped
+    // sending. Nothing compared the two, so a short transfer — a dropped notify,
+    // the F3 chunk-clamp bug at low MTU — resolved as success and wrote a corrupt
+    // file the user had no reason to distrust. For a device whose whole purpose is
+    // data collection, silently-wrong data is worse than a failed download.
+    if (dl.size > 0 && total !== dl.size) {
+      dl.reject(
+        new Error(`Incomplete transfer: got ${total} of ${dl.size} bytes. File not saved.`),
+      );
+      return;
+    }
+
     const out = new Uint8Array(total);
     let off = 0;
     for (const c of dl.chunks) {

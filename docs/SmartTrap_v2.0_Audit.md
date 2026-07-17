@@ -869,6 +869,54 @@ message — which is why F1 presents as "the app is broken" rather than "pairing
 3. Add a watchdog in `TrapClient.downloadFile` — reject if no `fileData` arrives for ~10 s —
    and reject `dl` from the `onDisconnected` handler.
 
+**Status: FIXED** *(2026-07-16)* — all three parts, plus **M10** (which folds in here) and a
+fourth the audit didn't ask for. **Verified against the trap on an Android 13 phone.**
+
+**The ~10 s watchdog in part 3 is wrong — it would abort healthy downloads.** `cmdGet` streams
+from `loop()`, and `recordEvent()` blocks `loop()` for `JPEG_BURST_COUNT`(10) ×
+`JPEG_BURST_INTERVAL_MS`(1000) + 300 ms warmup + 500 ms tail ≈ **10.8 s** (**F4**, confirmed
+against `:181-183`). A `GET` issued while a burst is recording waits that entire window before
+its first chunk — so a 10 s timer fires *during normal operation*, converting a rare hang into
+a routine failure, and precisely in F4's own scenario ("a moth triggers a burst while the user
+is browsing files"). Set to **20 s**, which clears the known blocking window with margin. It
+can come down if F4's burst ever moves off `loop()`; the constant says so.
+
+Applied:
+- `useTrap` gained `case 'error'` → clears `listing`, sets a new `lastError`, which
+  `FilesScreen` renders as a dismissible banner. `list`/`cd` clear it so stale errors don't
+  linger.
+- `TrapClient.emit` rejects an in-flight download on `error` and **consumes** it, so
+  `FilesScreen`'s `catch` reports once instead of the banner and the alert both firing. The
+  protocol has no correlation IDs, so an `ERROR:` mid-download is *attributed* to the
+  download — it's the only in-flight request that can hang forever. Noted in a comment.
+- Watchdog armed before the write lands (a `GET` can be silently dropped by the firmware
+  queue on overflow — **F4** — in which case no frame ever arrives and the timer is the only
+  thing that ends the wait), re-armed on every `fileStart`/`fileData`.
+- `onDisconnected` rejects `dl` (**M10**).
+- `failDownload` is the single exit for every failure: clear timer, drop `dl`, reject once.
+
+**Verified on hardware** — the Phase 1 exit test's last row, driven against the real trap:
+
+| Check | Result |
+|---|---|
+| Nonexistent file → `ERROR:NoSuchFile` | **"Download failed / NoSuchFile"** — not a hung spinner |
+| Listing still populates | `events`/`logs`/`daily` returned normally |
+| Real download still works | `beam_health.csv` — 600 of 600 bytes, byte-exact |
+
+*(The error was triggered by temporarily repointing the ↻ button at `__nope__.csv`, since the
+UI only offers files that exist; reverted immediately after. Not yet shown: error-then-
+successful-download **in one session** — the two runs were separated by an app restart, because
+Fast Refresh remounts `TrapProvider` and its cleanup calls `client.destroy()`. The un-wedge is
+argued from `failDownload` nulling `dl` and `finally` clearing `progress`, not observed.)*
+
+**The fourth part — and it found a CRITICAL bug.** `finishDownload` never compared bytes
+received against the size `FILE_START` advertised; `FILE_END` only means the firmware stopped
+sending. So a short transfer **resolved as success and wrote a corrupt file**. Adding that
+check immediately caught **F23**: `detections.csv` is 3,903 bytes on the card and arrives as
+2,866 or 3,416 depending on the attempt. The app had been saving those and reporting
+*"Downloaded"*. **See F23 — it is worse than everything M2 describes**, and M2's own fix is
+what made it visible.
+
 ---
 
 #### M3 · CRITICAL · Android 12+ BLE scan returns zero devices
@@ -1104,6 +1152,80 @@ unmount or disconnect — leaving the trap's AP up and draining battery after th
 away. **Fix:** make the URL tappable; send `WIFI:OFF` on unmount/disconnect, and add a
 firmware-side idle timeout (see Phase 4) as the backstop, since the phone may simply walk
 away.
+
+---
+
+#### F23 · CRITICAL · Every BLE download silently loses data — `notify()`'s return is ignored
+`SmartTrap_eai6.ino:1105-1112` (`bleSend`) · *found 2026-07-16 by downloading a real file to a
+real phone while testing **M2**; **not in the original audit***
+
+**BLE file download does not transfer the file.** It transfers *most* of it, silently, and
+the app reported success. Measured against `/logs/detections.csv` (**3,903 bytes on the
+card**, per `cmdList`'s `entry.size()`), on a Samsung SM-S134DL / Android 13, bonded, MTU
+negotiated:
+
+| Attempt | Bytes received | Verdict |
+|---|---|---|
+| 1 | **2,866** of 3,903 | app said *"Downloaded — Saved 2866 bytes"* ✅ |
+| 2 | **3,416** of 3,903 | app said *"Downloaded"* ✅ |
+| `beam_health.csv` (600 B) | **600** of 600 | genuinely exact |
+
+**Two different answers for the same file.** The loss is non-deterministic, so it is a race,
+not an off-by-one. Small files are exact, which is why nothing caught it: a 600-byte file is
+~2 notifications and never backs the queue up.
+
+**Root cause — the send is fire-and-forget:**
+
+```cpp
+void bleSend(const String& line) {
+    if (!bleConnected || bleNotifyCh == nullptr) return;
+    String out = line + "\n";
+    bleNotifyCh->setValue((uint8_t*)out.c_str(), out.length());
+    bleNotifyCh->notify();      // ← returns bool. Ignored.
+    delay(6);   // pace notifications so the phone's stack keeps up
+}
+```
+
+`NimBLECharacteristic::notify()` returns `false` when the host can't queue the packet (no
+mbuf / TX buffers full). Nothing checks it. `delay(6)` is not flow control — it is a guess
+about the peer's connection interval, and when the guess is wrong the chunk is dropped on the
+floor. `cmdGet` then sends `FILE_END` as if all was well, because it never learns.
+
+**This is the worst failure mode in the system.** The trap exists to collect data. A download
+that fails loudly costs a retry; a download that quietly returns 73% of a CSV — *with every
+surviving row perfectly well-formed*, so it passes every eyeball check — is corrupted research
+data that looks pristine. The first attempt's 2,866-byte file parsed as clean CSV: 46 valid
+rows, correct header, proper CRLF terminator, zero malformed lines. Nothing about it says
+"truncated" except comparing the byte count to a number nobody was comparing.
+
+**Detection (done, app side).** `TrapClient.finishDownload` now compares bytes received
+against the size `FILE_START` advertised and **rejects rather than saving** on mismatch:
+*"Incomplete transfer: got 3416 of 3903 bytes. File not saved."* `FILE_END` only ever meant
+"the firmware stopped sending" — it was never evidence of completeness, and nothing checked.
+That check is what turned this from invisible into a one-line reproduction. **It converts
+silent corruption into a loud failure; it does not fix the transfer.**
+
+**Fix (firmware, not yet done) — pick one:**
+1. **Respect the return value.** `while (!bleNotifyCh->notify()) { delay(2); }` with a retry
+   bound, so a full queue causes back-pressure instead of loss. Smallest change that makes
+   the transfer correct.
+2. **Use the callback.** Send the next chunk from `onStatus`/`onNotify` completion rather
+   than on a timer — real flow control, no `delay()` guessing.
+3. **Add integrity to the protocol.** `FILE_END:<bytes>:<crc32>` so both ends can agree a
+   transfer succeeded. Worth doing regardless of 1/2 — the app currently trusts a size the
+   firmware never re-verifies.
+
+Also note this **invalidates the F3 fix's premise**: F3 tunes the chunk *size* for a low-MTU
+fallback, but chunks are being lost at the *send* layer irrespective of size. Do F23 first, or
+F3's exit test ("download a >100 KB file and byte-compare") cannot pass at any MTU.
+
+**Not yet determined:** whether `notify()` is actually returning `false` (needs a serial
+counter on the failure path — the trap was on battery, no serial attached), and whether a
+second contributor exists in `TrapClient`'s notify framing, which treats a newline-less
+fragment as a complete message and discards the remainder (`TrapClient.ts:154-158`). That
+path is unreachable at MTU 517 (a 486-byte `DATA:` line fits one notification) but would bite
+at a lower negotiated MTU. **Instrument `bleSend`'s return before choosing a fix** — the
+mechanism above is inferred from source plus the drop pattern, not yet observed directly.
 
 ---
 

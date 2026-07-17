@@ -24,6 +24,9 @@ interface TrapContextValue {
   path: string;
   entries: FileEntry[];
   listing: boolean;
+  /** Last `ERROR:` the trap sent that wasn't consumed by a download (M2). */
+  lastError: string | null;
+  clearError: () => void;
   // discovery
   found: Device[];
   scanError: string | null;
@@ -72,6 +75,7 @@ export function TrapProvider({ children }: { children: React.ReactNode }) {
   const [listing, setListing] = useState(false);
   const [found, setFound] = useState<Device[]>([]);
   const [scanError, setScanError] = useState<string | null>(null);
+  const [lastError, setLastError] = useState<string | null>(null);
 
   // Fold notify messages into state.
   useEffect(() => {
@@ -116,6 +120,14 @@ export function TrapProvider({ children }: { children: React.ReactNode }) {
           break;
         case 'wifiDown':
           setWifi(null);
+          break;
+        case 'error':
+          // M2: without this the switch dropped every ERROR: on the floor, so a
+          // failed LIST left `listing` true forever — the spinner that looked like
+          // a hung app. Download errors never reach here; TrapClient consumes those
+          // to reject the transfer (and FilesScreen reports them).
+          setListing(false);
+          setLastError(msg.reason);
           break;
       }
     });
@@ -184,10 +196,13 @@ export function TrapProvider({ children }: { children: React.ReactNode }) {
     setState('disconnected');
   }, [client]);
 
+  const clearError = useCallback(() => setLastError(null), []);
+
   const list = useCallback(
     async (p?: string) => {
       setListing(true);
       setEntries([]);
+      setLastError(null);
       await client.send(Cmd.list(p));
     },
     [client],
@@ -197,6 +212,7 @@ export function TrapProvider({ children }: { children: React.ReactNode }) {
     async (dir: string) => {
       setListing(true);
       setEntries([]);
+      setLastError(null);
       await client.send(Cmd.cd(dir));
     },
     [client],
@@ -219,14 +235,14 @@ export function TrapProvider({ children }: { children: React.ReactNode }) {
   const value = useMemo<TrapContextValue>(
     () => ({
       state, status, diag, mem, sd, detections, beamBlocked, lastEvent, wifi,
-      path, entries, listing, found, scanError,
+      path, entries, listing, found, scanError, lastError, clearError,
       startScan, stopScan, connect, disconnect, refresh,
       list, cd, download, cancelDownload, del, reset, setTime,
       wifiOn, wifiOff, usbMode, send,
     }),
     [
       state, status, diag, mem, sd, detections, beamBlocked, lastEvent, wifi,
-      path, entries, listing, found, scanError,
+      path, entries, listing, found, scanError, lastError, clearError,
       startScan, stopScan, connect, disconnect, refresh,
       list, cd, download, cancelDownload, del, reset, setTime,
       wifiOn, wifiOff, usbMode, send,

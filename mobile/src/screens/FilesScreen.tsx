@@ -24,7 +24,8 @@ function fmtSize(n?: number): string {
 }
 
 export default function FilesScreen() {
-  const { path, entries, listing, list, cd, download, cancelDownload, del, wifi, wifiOn, wifiOff } = useTrap();
+  const { path, entries, listing, lastError, clearError, list, cd, download, cancelDownload, del, wifi, wifiOn, wifiOff } =
+    useTrap();
   const [progress, setProgress] = useState<{ name: string; pct: number } | null>(null);
 
   useEffect(() => {
@@ -76,6 +77,13 @@ export default function FilesScreen() {
           <Text style={styles.upText}>↻</Text>
         </Pressable>
       </View>
+
+      {lastError ? (
+        <Pressable onPress={clearError} style={styles.errorBox}>
+          <Text style={styles.errorText}>⚠️ {lastError}</Text>
+          <Text style={styles.errorHint}>Tap to dismiss</Text>
+        </Pressable>
+      ) : null}
 
       {progress ? (
         <View style={styles.progressWrap}>
@@ -160,6 +168,16 @@ const styles = StyleSheet.create({
   size: { color: theme.textDim, fontSize: 12, marginTop: 2 },
   act: { padding: 8 },
   actText: { fontSize: 18 },
+  errorBox: {
+    backgroundColor: 'rgba(255,90,90,0.12)',
+    borderWidth: 1,
+    borderColor: theme.danger,
+    borderRadius: 8,
+    padding: 10,
+    marginBottom: 10,
+  },
+  errorText: { color: theme.danger, fontWeight: '700' },
+  errorHint: { color: theme.textDim, fontSize: 11, marginTop: 2 },
   progressWrap: { marginBottom: 12, gap: 8 },
   progTrack: { height: 14, borderRadius: 7, backgroundColor: 'rgba(0,0,0,0.3)', overflow: 'hidden' },
   progFill: { height: '100%', backgroundColor: theme.accent },

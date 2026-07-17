@@ -1,5 +1,5 @@
 import React, { useEffect } from 'react';
-import { View, Text, ScrollView, StyleSheet, RefreshControl } from 'react-native';
+import { View, Text, ScrollView, StyleSheet, RefreshControl, Alert } from 'react-native';
 import { useTrap } from '../ble/useTrap';
 import { Card, StatTile, Row, StatusDot, Button } from '../components/ui';
 import { theme } from '../theme';
@@ -22,6 +22,12 @@ export default function DashboardScreen() {
     setRefreshing(true);
     try {
       await refresh();
+    } catch (e: any) {
+      // M6: refresh() throws 'Not connected' from TrapClient.send, and neither the
+      // RefreshControl nor the Button consumes the returned promise — so this was an
+      // unhandled rejection (redbox in dev, silent in production) every time the trap
+      // went out of range mid-pull.
+      Alert.alert('Refresh failed', e?.message ?? 'The trap is not connected.');
     } finally {
       setRefreshing(false);
     }
