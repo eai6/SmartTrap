@@ -167,7 +167,11 @@
 // trap that has never been configured.
 #define DEFAULT_DEVICE_NAME "SmartTrap_001"
 #define DEFAULT_BURST_COUNT 10
-#define DEFAULT_COOLDOWN_S  15
+// 21 = the ~10.3s burst (10 frames x 1000ms + 300ms warmup) + ~10s of real idle
+// listening. The cooldown is timed from DETECTION and the burst sits inside it, so
+// "10s of quiet after the capture" is 21 here, not 10 — a 10 would expire before the
+// burst even ended and suppress nothing at all.
+#define DEFAULT_COOLDOWN_S  21
 #define DEFAULT_PASSKEY     123456
 
 // Bounds. Rejected outright rather than clamped, so a typo can't quietly become a
