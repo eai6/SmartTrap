@@ -869,6 +869,59 @@ the app has no reason to want location:
 **Alternative:** keep FINE_LOCATION and request it alongside the BT permissions on API 31+.
 Worse UX (a location prompt for a moth trap invites denial), same result.
 
+**Status: FIXED** *(2026-07-16)* — applied as written: `neverForLocation: true` on the plugin,
+and **both** `BLUETOOTH_SCAN` and `ACCESS_FINE_LOCATION` removed from `android.permissions`.
+`permissions.ts` needed no change — requesting `BLUETOOTH_SCAN`/`BLUETOOTH_CONNECT` on API 31+
+and `ACCESS_FINE_LOCATION` below it is exactly right once the manifest is correct.
+
+**"and remove … BLUETOOTH_SCAN from android.permissions" is load-bearing, not tidiness —
+and the audit didn't say why.** The plugin's `addScanPermissionToManifest`
+(`withBLEAndroidManifest.js:58`) is a **no-op if `BLUETOOTH_SCAN` already exists**:
+
+```js
+if (!androidManifest.manifest['uses-permission'].find(item => item.$['android:name'] === '…BLUETOOTH_SCAN')) {
+    // only here does it attach usesPermissionFlags="neverForLocation"
+}
+```
+
+Expo emits `android.permissions` entries as plain `<uses-permission>` elements, so the
+plugin finds `BLUETOOTH_SCAN` already present and returns without ever attaching the flag.
+**Setting `neverForLocation: true` while leaving the array alone silently does nothing.**
+
+**Verified by counterfactual prebuild**, because "the flag is set" and "the flag reached the
+manifest" are different claims — the distinction that made **F7** a no-op:
+
+| `app.json` | Generated manifest |
+|---|---|
+| `BLUETOOTH_SCAN` listed + `neverForLocation: true` | `<uses-permission android:name="…BLUETOOTH_SCAN"/>` — **flag absent** |
+| `BLUETOOTH_SCAN` removed + `neverForLocation: true` | `<uses-permission android:name="…BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" tools:targetApi="31"/>` |
+
+**The half-applied fix is worse than the bug.** `addLocationPermissionToManifest` is a
+*separate* function with no such early-return, so it caps location at `maxSdkVersion="30"`
+regardless. Set `neverForLocation` without clearing the array and you get `BLUETOOTH_SCAN`
+**without** the flag (so Android still demands location for scan results) **and**
+`ACCESS_FINE_LOCATION` undeclared on API 31+ (so it can never be granted). Today's bug at
+least leaves the user a manual grant in system settings as a workaround; that state leaves
+none. Anyone applying only the plugin line from this finding lands there.
+
+**Final manifest** (`expo prebuild -p android`, ble-plx 3.5.1):
+
+```xml
+<uses-permission-sdk-23 android:name="android.permission.ACCESS_COARSE_LOCATION" android:maxSdkVersion="30"/>
+<uses-permission-sdk-23 android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="30"/>
+<uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
+<uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" tools:targetApi="31"/>
+```
+
+Location survives only for Android ≤11, which still genuinely requires it to scan — so the
+`sdk < 31` branch of `permissions.ts` keeps working. On 12+ location is neither declared nor
+requested. Note the installed plugin is **3.5.1**, not the `^3.2.1` in `package.json` — the
+`^` floated it, so the verification above is against 3.5.1 specifically.
+
+**Not verified:** that an Android 12+ phone now actually returns scan results — that needs a
+phone and is the Phase 1 exit test. The manifest is necessary; only a real scan proves it
+sufficient. *(Same caveat shape as F1: flags set ≠ pairing proven.)*
+
 ---
 
 #### M4 · HIGH · Downloaded files are unreachable on iOS
@@ -923,6 +976,26 @@ surfaces the disconnect.
 permission, exactly the situation **M3** creates — it becomes an unhandled rejection instead
 of taking the `setError` path. **Fix:** move it inside the `try`; `void begin().catch(...)`.
 
+**Status: FIXED** *(2026-07-16)* — `ensureBlePermissions()` moved inside the `try`, and the
+`useEffect` call site is now `void begin()`. `begin()` no longer rejects (it catches
+internally), so `void` alone is sufficient and `.catch()` on top would be dead code — the
+audit's suggested `void begin().catch(...)` is belt-and-braces for a promise that can't
+reject. `onPress={begin}` is fine unchanged: RN's `Pressable` ignores the returned promise.
+
+**Found while fixing it — the same bug one layer down, and it is the more likely one.**
+`TrapClient.startScan` opened with `if (error || !device) return;` (`TrapClient.ts:103`),
+**silently discarding every scan error**. That is the actual mechanism behind M3's
+*"the list sits on 'Scanning for traps…' forever"*: ble-plx stops the scan on error, so the
+callback never fires again, and the UI has no idea. M7's unhandled rejection needs an OEM
+that throws; **this path needs nothing** — it swallows the ordinary `BluetoothLE is
+powered off` and permission errors on every device.
+
+Fixed alongside: `startScan` takes an optional `onError`, stops the scan, and reports.
+The error arrives *after* `startScan()`'s promise has resolved, so it can't be thrown —
+it lands in a new `scanError` context field that `ScanScreen` renders. Without this, a
+residual Phase 1 scan failure on a real phone would present as an eternal spinner with no
+diagnostic, which is precisely the debugging position not to be in at the exit test.
+
 ---
 
 #### M8 · MEDIUM · Android ≤11 doesn't check whether location *services* are on
@@ -941,6 +1014,11 @@ silently returns nothing — same dead-end as M3, different cause. **Fix:** chec
 `react-native-ble-plx` cannot run in Expo Go, so a dev build is mandatory — the flag without
 the package produces a launcher that won't deep-link back. **Fix:**
 `npx expo install expo-dev-client`.
+
+**Status: FIXED** *(2026-07-16)* — `npx expo install expo-dev-client` added
+`expo-dev-client@~4.0.29`, the SDK 51-matched version (`expo install` resolves against the
+SDK, which is why it was used over `npm install`). `npm run start` now has the package its
+`--dev-client` flag has always assumed.
 
 ---
 
@@ -1207,11 +1285,12 @@ The "app is dead" trio. After this the happy path works end-to-end.
 
 | Fix | Where | Note |
 |-----|-------|------|
-| **F1** — add `WRITE_ENC` / `READ_ENC` | `SmartTrap_eai6.ino:898-904` | Triggers the passkey prompt. Decide the pre-bond `STATUS` question here. |
-| **M3** — `neverForLocation`, drop `ACCESS_FINE_LOCATION` | `mobile/app.json` | Requires a rebuild, not just a reload. |
-| **M2** — handle `case 'error'`, reject `dl`, add watchdog | `useTrap.tsx`, `TrapClient.ts` | Do this **with** F1 — it's what turns the next failure into a message instead of a spinner. |
-| **F7** — pin NimBLE 1.4.x + `#error` guard | `README.md`, `SmartTrap_eai6.ino` | Do first; otherwise the build fails before anything else can be tested. |
-| **M9** — add `expo-dev-client` | `mobile/package.json` | Needed to run the app at all. |
+| ~~**F1** — add `WRITE_ENC` / `READ_ENC`~~ | ~~`SmartTrap_eai6.ino:898-904`~~ | **done 2026-07-16** — folded into the F20 NimBLE 2.x port. Passkey prompt itself still unproven. |
+| ~~**M3** — `neverForLocation`, drop `ACCESS_FINE_LOCATION`~~ | ~~`mobile/app.json`~~ | **done 2026-07-16** — verified in the generated manifest, incl. a counterfactual proving the half-fix is a silent no-op. Rebuild, not reload. |
+| ~~**M7** — guard the await in the scan flow~~ | ~~`ScanScreen.tsx`~~ | **done 2026-07-16** — pulled forward from Phase 3; it's the same swallowed-error path as M3's spinner. Also un-swallowed `startScan`'s errors. |
+| ~~**M9** — add `expo-dev-client`~~ | ~~`mobile/package.json`~~ | **done 2026-07-16** — `expo-dev-client@~4.0.29`. |
+| **M2** — handle `case 'error'`, reject `dl`, add watchdog | `useTrap.tsx`, `TrapClient.ts` | **Still open** — the last Phase 1 item. Turns the next failure into a message instead of a spinner. |
+| ~~**F7** — pin NimBLE 1.4.x + `#error` guard~~ | — | **Do not apply.** Superseded by F20; direction backwards, guard a no-op. |
 
 **Exit test:** flash → app scans → finds `SmartTrap_001` on **both** an Android 13 device and
 an iPhone → pairs with passkey `123456` → Dashboard populates → **Files lists `/logs`** →

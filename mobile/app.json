@@ -22,10 +22,8 @@
     },
     "android": {
       "package": "net.insectnet.smarttrap",
+      "//": "Bluetooth and location permissions are owned by the react-native-ble-plx plugin below — do not list them here. Declaring BLUETOOTH_SCAN in this array makes the plugin's neverForLocation flag a silent no-op (see M3).",
       "permissions": [
-        "android.permission.BLUETOOTH_SCAN",
-        "android.permission.BLUETOOTH_CONNECT",
-        "android.permission.ACCESS_FINE_LOCATION",
         "android.permission.ACCESS_NETWORK_STATE",
         "android.permission.CHANGE_NETWORK_STATE",
         "android.permission.ACCESS_WIFI_STATE",
@@ -38,6 +36,7 @@
         {
           "isBackgroundEnabled": true,
           "modes": ["central"],
+          "neverForLocation": true,
           "bluetoothAlwaysPermission": "SmartTrap uses Bluetooth to connect to your moth trap."
         }
       ],

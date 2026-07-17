@@ -26,6 +26,7 @@ interface TrapContextValue {
   listing: boolean;
   // discovery
   found: Device[];
+  scanError: string | null;
   // actions
   startScan: () => Promise<void>;
   stopScan: () => void;
@@ -70,6 +71,7 @@ export function TrapProvider({ children }: { children: React.ReactNode }) {
   const [entries, setEntries] = useState<FileEntry[]>([]);
   const [listing, setListing] = useState(false);
   const [found, setFound] = useState<Device[]>([]);
+  const [scanError, setScanError] = useState<string | null>(null);
 
   // Fold notify messages into state.
   useEffect(() => {
@@ -124,6 +126,7 @@ export function TrapProvider({ children }: { children: React.ReactNode }) {
 
   const startScan = useCallback(async () => {
     setFound([]);
+    setScanError(null);
     setState('scanning');
     const ok = await client.waitUntilPoweredOn();
     if (!ok) {
@@ -131,11 +134,19 @@ export function TrapProvider({ children }: { children: React.ReactNode }) {
       throw new Error('Bluetooth is off');
     }
     const seen = new Set<string>();
-    client.startScan((device) => {
-      if (seen.has(device.id)) return;
-      seen.add(device.id);
-      setFound((prev) => [...prev, device]);
-    });
+    client.startScan(
+      (device) => {
+        if (seen.has(device.id)) return;
+        seen.add(device.id);
+        setFound((prev) => [...prev, device]);
+      },
+      (err) => {
+        // Arrives after startScan() has already resolved, so it can't throw —
+        // it has to land in state or it's invisible.
+        setScanError(err.message || 'Scan failed');
+        setState('disconnected');
+      },
+    );
   }, [client]);
 
   const stopScan = useCallback(() => {
@@ -208,14 +219,14 @@ export function TrapProvider({ children }: { children: React.ReactNode }) {
   const value = useMemo<TrapContextValue>(
     () => ({
       state, status, diag, mem, sd, detections, beamBlocked, lastEvent, wifi,
-      path, entries, listing, found,
+      path, entries, listing, found, scanError,
       startScan, stopScan, connect, disconnect, refresh,
       list, cd, download, cancelDownload, del, reset, setTime,
       wifiOn, wifiOff, usbMode, send,
     }),
     [
       state, status, diag, mem, sd, detections, beamBlocked, lastEvent, wifi,
-      path, entries, listing, found,
+      path, entries, listing, found, scanError,
       startScan, stopScan, connect, disconnect, refresh,
       list, cd, download, cancelDownload, del, reset, setTime,
       wifiOn, wifiOff, usbMode, send,

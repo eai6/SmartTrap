@@ -20,6 +20,7 @@ import {
 
 type MessageListener = (msg: TrapMessage) => void;
 type DeviceListener = (device: Device) => void;
+type ScanErrorListener = (error: Error) => void;
 
 export interface DownloadResult {
   name: string;
@@ -98,9 +99,16 @@ export class TrapClient {
 
   // -- scan ----------------------------------------------------------------
 
-  startScan(onDevice: DeviceListener) {
+  startScan(onDevice: DeviceListener, onError?: ScanErrorListener) {
     this.manager.startDeviceScan([SERVICE_UUID], { allowDuplicates: false }, (error, device) => {
-      if (error || !device) return;
+      // A scan error is terminal — ble-plx stops the scan. Dropping it here is
+      // what turns "no permission" into a spinner that never resolves.
+      if (error) {
+        this.manager.stopDeviceScan();
+        onError?.(error);
+        return;
+      }
+      if (!device) return;
       const named = device.name || device.localName || '';
       if (named.startsWith(DEVICE_NAME_PREFIX) || device.serviceUUIDs?.includes(SERVICE_UUID)) {
         onDevice(device);

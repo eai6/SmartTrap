@@ -7,20 +7,23 @@ import { Button, Spinner } from '../components/ui';
 import { theme } from '../theme';
 
 export default function ScanScreen() {
-  const { state, found, startScan, stopScan, connect } = useTrap();
+  const { state, found, scanError, startScan, stopScan, connect } = useTrap();
   const [error, setError] = useState<string | null>(null);
+  const shown = error ?? scanError;
 
   const scanning = state === 'scanning';
   const connecting = state === 'connecting';
 
   const begin = async () => {
     setError(null);
-    const ok = await ensureBlePermissions();
-    if (!ok) {
-      setError('Bluetooth permission denied. Enable it in Settings.');
-      return;
-    }
     try {
+      // Some OEMs throw from requestMultiple rather than returning 'denied',
+      // so this has to be inside the try, not before it.
+      const ok = await ensureBlePermissions();
+      if (!ok) {
+        setError('Bluetooth permission denied. Enable it in Settings.');
+        return;
+      }
       await startScan();
     } catch (e: any) {
       setError(e?.message ?? 'Scan failed');
@@ -28,7 +31,7 @@ export default function ScanScreen() {
   };
 
   useEffect(() => {
-    begin();
+    void begin();
     return () => stopScan();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -48,7 +51,7 @@ export default function ScanScreen() {
       <Text style={styles.subtitle}>Find a trap nearby</Text>
 
       {connecting ? <Spinner label="Connecting & pairing…" /> : null}
-      {error ? <Text style={styles.error}>{error}</Text> : null}
+      {shown ? <Text style={styles.error}>{shown}</Text> : null}
 
       <FlatList
         style={{ flex: 1 }}
