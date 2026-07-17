@@ -246,8 +246,40 @@ and now it doesn't need to). Protocol doc §3 updated to describe what the code 
 does, closing **D4**.
 
 **Hardware status:** the firmware advertises with the flags set and boots clean (see F20).
-**The passkey prompt itself is not yet verified** — that needs a phone, and is the Phase 1
-exit test. Setting `_ENC` is necessary for pairing; only a real central proves it sufficient.
+~~**The passkey prompt itself is not yet verified**~~ — superseded by the phone test below.
+
+**VERIFIED WITH A PHONE** *(2026-07-16 — Samsung SM-S134DL, Android 13)*. The gate works
+end-to-end: the app connects and **`Files` lists the SD card root** (`.Spotlight-V100`,
+`events`, `logs`, `daily`). That listing *is* the proof — `LIST` is behind `isAuthed()` →
+`bleEncrypted`, and `bleEncrypted` only flips in `onAuthenticationComplete`. A populated
+listing is unreachable unless the link encrypted **and** the 2.x callback actually fired.
+That closes the loop the port left open: F20 marked all callbacks `override` so a signature
+drift becomes a compile error, and this proves the one that matters is invoked at runtime.
+
+Android confirms the bond independently:
+
+```
+Bonded devices:
+  (Connected) E0:72:A1:F9:AC:49 [ LE ] SmartTrap_001
+bt_btm_sec: ... request:encrypt state:encrypted sec_flags:0x3088
+```
+
+**The bond is authenticated, not "Just Works"** — which is the part worth checking rather
+than assuming, because *both* produce an encrypted link and a working `LIST`, and only one
+resists MITM. `sec_flags:0x3088` carries `0x2000` `BTM_SEC_LE_LINK_KEY_AUTHED` (with `0x1000`
+LINK_KEY_KNOWN, `0x0080` IN_USE, `0x0008` NAME_KNOWN). Just Works yields a key that is *known
+but not authed* — `0x1000` set, `0x2000` clear. So Passkey Entry was genuinely negotiated,
+and `BLE_HS_IO_DISPLAY_ONLY` + `setSecurityPasskey` are doing real work. *(Flag decode is
+against AOSP `btm_api_types.h` constants; the observable claim is the bit, the naming is the
+interpretation.)*
+
+**Still not directly observed: the passkey prompt itself.** The phone was **already bonded**,
+so it silently reconnected — correct behaviour (the mobile README promises exactly this), but
+it means nobody has watched `123456` be typed against this build. The authenticated key
+proves a passkey pairing happened *at some point*; it does not prove the first-contact UX.
+**To close this:** forget `SmartTrap_001` in Android Settings → Bluetooth, then reconnect.
+`adb shell cmd bluetooth_manager` exposes only `enable`/`disable`, so this cannot be
+scripted — it is a manual step. That is the last unproven inch of F1.
 
 ---
 
@@ -918,9 +950,40 @@ Location survives only for Android ≤11, which still genuinely requires it to s
 requested. Note the installed plugin is **3.5.1**, not the `^3.2.1` in `package.json` — the
 `^` floated it, so the verification above is against 3.5.1 specifically.
 
-**Not verified:** that an Android 12+ phone now actually returns scan results — that needs a
-phone and is the Phase 1 exit test. The manifest is necessary; only a real scan proves it
-sufficient. *(Same caveat shape as F1: flags set ≠ pairing proven.)*
+**VERIFIED ON HARDWARE** *(2026-07-16 — Samsung SM-S134DL, Android 13 / SDK 33, the exact
+case this finding describes)*. The app scans and **finds `SmartTrap_001` (E0:72:A1:F9:AC:49,
+−34 dBm)**.
+
+The device state is the proof, not the screenshot:
+
+```
+requested permissions:  android.permission.BLUETOOTH_CONNECT
+                        android.permission.BLUETOOTH_SCAN     ← and nothing else
+        BLUETOOTH_SCAN: granted=true, flags=[USER_SET|...]
+```
+
+**No location permission is requested, granted, or even listed** — `maxSdkVersion=30` means
+Android 13 doesn't consider it declared. The app holds `BLUETOOTH_SCAN` + `BLUETOOTH_CONNECT`
+and finds the trap. That is precisely what M3 said was impossible before the fix.
+
+**Why an empty list would have proved nothing, and what actually discriminates.** The
+pre-fix failure is *silent*: `GattService` drops results for a client lacking location
+permission rather than throwing. So "scanner registered, no `SecurityException`, empty list"
+is equally consistent with a fixed app and a broken one — and the fixed app's spinner is
+pixel-identical to the bug. The only discriminating evidence is a device *appearing* while
+no location permission is held. Until the trap was powered on, this finding was
+**unverifiable**, not "probably fine". Worth remembering: the natural test here quietly
+proves nothing.
+
+Corroborating, from the same run — our app's scanner is a registered client of the stack:
+
+```
+GATT Scanner Map:  app_if: 4, appName: net.insectnet.smarttrap
+```
+
+**Not verified:** Android ≤11. The `sdk < 31` branch of `permissions.ts` (and **M8**) is
+untested — `maxSdkVersion=30` keeps `ACCESS_FINE_LOCATION` available there by design, but no
+Android 11-or-below device has run this build.
 
 ---
 
@@ -1296,6 +1359,24 @@ The "app is dead" trio. After this the happy path works end-to-end.
 an iPhone → pairs with passkey `123456` → Dashboard populates → **Files lists `/logs`** →
 download `detections.csv` → contents match the card. Then deliberately request a nonexistent
 file and confirm an *error message* appears rather than a hung spinner.
+
+**PARTIALLY PASSED** *(2026-07-16 — Samsung SM-S134DL, Android 13 / SDK 33)*. Debug APK built
+(`assembleDebug`, 5m41s) and installed; Metro over `adb reverse`.
+
+| Step | Result |
+|---|---|
+| App scans → finds `SmartTrap_001` | **PASS** — E0:72:A1:F9:AC:49, −34 dBm, no location permission held (**M3**) |
+| Connects & bonds | **PASS** — authenticated LE bond, `sec_flags:0x3088` (**F1**) |
+| Files lists the SD root | **PASS** — `events`, `logs`, `daily` returned over the bonded link |
+| Pairs *with the passkey prompt* | **NOT OBSERVED** — phone was already bonded; forget the device in Settings to see first-contact |
+| Dashboard populates | **NOT CHECKED** this run |
+| Download `detections.csv`, byte-compare | **NOT DONE** |
+| Nonexistent file → error, not a spinner | **NOT DONE** — blocked on **M2**, still open |
+| iPhone, both halves | **NOT DONE** — no iOS device |
+
+The Android happy path to *Files listing* is real. The last two rows are the ones that still
+matter: the error path is **M2**, which is the remaining Phase 1 item, and until it lands a
+failed download still wedges the UI regardless of everything proven above.
 
 ### Phase 2 — Stop corrupting data *(1 day)*
 
