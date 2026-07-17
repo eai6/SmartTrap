@@ -41,6 +41,11 @@ export interface TrapStatus {
   schedule?: string;
   active?: boolean;
   detections?: number;
+  /** Mid-burst right now. */
+  recording?: boolean;
+  /** Seconds left in the post-detection cooldown, during which the ISR ignores
+   *  beam breaks. Carried on STATUS so an app connecting mid-cooldown isn't blind. */
+  cooldown?: number;
 }
 
 export interface TrapDiag {
@@ -83,6 +88,9 @@ export interface DetectionEvent {
   time: string;
   frames: number;
   dir: string;
+  /** Seconds of cooldown REMAINING when the trap sent this — not the total. The
+   *  ~11s burst has already consumed most of the window by the time EVENT lands. */
+  cooldown?: number;
 }
 
 /** A parsed notify line, discriminated by `kind`. */
@@ -92,6 +100,7 @@ export type TrapMessage =
   | { kind: 'memory'; mem: MemInfo }
   | { kind: 'sdinfo'; sd: SdInfo }
   | { kind: 'detections'; count: number }
+  | { kind: 'recStart'; detections: number }
   | { kind: 'event'; event: DetectionEvent }
   | { kind: 'beam'; blocked: boolean }
   | { kind: 'path'; path: string }
@@ -136,6 +145,8 @@ export function parseLine(line: string): TrapMessage {
         schedule: m.sched,
         active: m.active ? m.active === 'YES' : undefined,
         detections: m.det != null ? parseInt(m.det, 10) : undefined,
+        recording: m.rec != null ? m.rec === '1' : undefined,
+        cooldown: m.cool != null ? parseInt(m.cool, 10) : undefined,
       },
     };
   }
@@ -154,6 +165,12 @@ export function parseLine(line: string): TrapMessage {
   if (text.startsWith('DETECTIONS:')) {
     return { kind: 'detections', count: parseInt(text.slice(11), 10) || 0 };
   }
+  // Must precede the RESET:/generic checks — pushed when a burst STARTS, ~11s
+  // before EVENT, so the app can show the detection as it happens instead of
+  // looking idle through the whole capture.
+  if (text.startsWith('REC:START:')) {
+    return { kind: 'recStart', detections: parseInt(text.slice(10), 10) || 0 };
+  }
   if (text.startsWith('EVENT:')) {
     const m = kv(text.slice(6));
     return {
@@ -163,6 +180,7 @@ export function parseLine(line: string): TrapMessage {
         time: m.time || '',
         frames: parseInt(m.frames, 10) || 0,
         dir: m.dir || '',
+        cooldown: m.cool != null ? parseInt(m.cool, 10) : undefined,
       },
     };
   }

@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import { View, Text, ScrollView, StyleSheet, RefreshControl, Alert } from 'react-native';
 import { useTrap } from '../ble/useTrap';
 import { Card, StatTile, Row, StatusDot, Button } from '../components/ui';
@@ -9,12 +9,35 @@ function ok(v?: string) {
 }
 
 export default function DashboardScreen() {
-  const { status, diag, mem, sd, detections, beamBlocked, lastEvent, refresh, disconnect } = useTrap();
+  const { status, diag, mem, sd, detections, beamBlocked, lastEvent, recording, cooldownUntil, refresh, disconnect } =
+    useTrap();
+  // Local 1 Hz tick. The countdown is driven from cooldownUntil rather than polled:
+  // the whole window is ~15s, so no poll rate the trap can survive would render it
+  // smoothly. The trap pushes REC:START and EVENT(cool=); this just animates it.
+  const [, tick] = useState(0);
+  useEffect(() => {
+    if (!cooldownUntil) return;
+    const id = setInterval(() => tick((n) => n + 1), 1000);
+    return () => clearInterval(id);
+  }, [cooldownUntil]);
+
+  const coolLeft = cooldownUntil ? Math.max(0, Math.ceil((cooldownUntil - Date.now()) / 1000)) : 0;
   const [refreshing, setRefreshing] = React.useState(false);
 
-  // Poll status every 30s while the dashboard is mounted.
+  // Poll every 10s (was 30s). This only fetches SLOW-moving things — uptime, clock,
+  // storage, memory, component health. Everything live (detections, recording,
+  // cooldown) is PUSHED by the trap via EVENT/REC:START, so no poll rate is what
+  // makes the dashboard feel responsive.
+  //
+  // 10s is near the safe ceiling, and the limit is the firmware, not the phone:
+  // refresh() is 2 commands (STATUS+DIAG), recordEvent() blocks loop() for ~11s so
+  // nothing is drained during a burst, and CMD_QUEUE_LEN is 8 (7 usable) with
+  // bleQueueCommand SILENTLY discarding on overflow (F4). At 10s a burst absorbs
+  // ~1 poll = 2 commands. At 2s it would be ~5 polls = 10 commands — overflow, and
+  // the dropped ones never answer. Don't go below ~5s until F2/F4 land (queue 16 +
+  // ERROR:Busy), and note a faster poll also costs battery on a solar-powered trap.
   useEffect(() => {
-    const id = setInterval(() => refresh().catch(() => undefined), 30000);
+    const id = setInterval(() => refresh().catch(() => undefined), 10000);
     return () => clearInterval(id);
   }, [refresh]);
 
@@ -64,6 +87,23 @@ export default function DashboardScreen() {
           <Text style={styles.eventLine}>
             Last: {lastEvent.time} · {lastEvent.frames} frames
           </Text>
+        ) : null}
+
+        {/* A trap mid-burst or in cooldown is BLIND — the ISR drops beam breaks
+            without counting them. Saying so is the difference between "it's broken"
+            and "it's busy", which is the whole reason this exists. */}
+        {recording ? (
+          <View style={[styles.stateBox, { borderColor: theme.accent }]}>
+            <Text style={[styles.stateText, { color: theme.accent }]}>🔴 Recording burst…</Text>
+            <Text style={styles.stateHint}>Capturing 10 frames (~11s). Beam breaks aren't counted right now.</Text>
+          </View>
+        ) : coolLeft > 0 ? (
+          <View style={[styles.stateBox, { borderColor: theme.warn }]}>
+            <Text style={[styles.stateText, { color: theme.warn }]}>⏳ Cooling down — {coolLeft}s</Text>
+            <Text style={styles.stateHint}>
+              Ignoring the beam so one moth isn't counted twice. It won't detect again until this clears.
+            </Text>
+          </View>
         ) : null}
       </Card>
 
@@ -115,6 +155,15 @@ const styles = StyleSheet.create({
   bigLabel: { color: theme.textDim, textAlign: 'center' },
   bigCount: { color: theme.accent, fontSize: 56, fontWeight: '800', textAlign: 'center' },
   eventLine: { color: theme.textDim, textAlign: 'center', marginTop: 4 },
+  stateBox: {
+    marginTop: 12,
+    borderWidth: 1,
+    borderRadius: 8,
+    padding: 10,
+    backgroundColor: 'rgba(255,255,255,0.04)',
+  },
+  stateText: { fontWeight: '700', textAlign: 'center' },
+  stateHint: { color: theme.textDim, fontSize: 12, textAlign: 'center', marginTop: 4 },
   compRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 6 },
   compName: { color: theme.text, flex: 1 },
   compVal: { fontWeight: '700' },

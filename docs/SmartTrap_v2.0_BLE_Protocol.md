@@ -126,8 +126,16 @@ Each response is a UTF‑8 line. Structured lines are `PREFIX:key=val,key=val`.
 ### STATUS
 ```
 STATUS:name=SmartTrap_001,v=2.0,uptime=3h12m,time=2026-07-16 21:04:33,
-       sched=20:00-06:00,active=YES,det=142
+       sched=20:00-06:00,active=YES,det=142,rec=0,cool=0
 ```
+`rec` is `1` while a JPEG burst is capturing. `cool` is **seconds remaining** in the
+post-detection cooldown (`0` when not cooling down).
+
+**While `rec=1` or `cool>0` the trap is blind** — the ISR drops beam breaks without
+counting them, so no detection can occur and none is recorded. Both are carried on `STATUS`
+so an app that connects mid-cooldown, with no `REC:START`/`EVENT` to learn from, does not
+mistake a busy trap for an idle one. Total blind time per moth is the burst (~11 s) plus the
+remainder of `POST_DETECTION_COOLDOWN_MS` (15 s), measured from the moment of detection.
 
 ### DIAG
 ```
@@ -150,10 +158,24 @@ DETECTIONS:142
 ```
 
 ### Live detection push (unsolicited)
-When a moth is detected the device pushes:
+A detection pushes **two** lines, ~11 seconds apart — the burst blocks `loop()` for its whole
+duration, and without the first line the app would look idle through the most interesting
+11 seconds of the night.
+
+**1. Burst started** — sent immediately on detection, carrying the new count:
 ```
-EVENT:det=143,time=2026-07-16 21:05:10,frames=10,dir=/events/20260716
+REC:START:143
 ```
+
+**2. Burst finished** — sent when the frames are on the card:
+```
+EVENT:det=143,time=2026-07-16 21:05:10,frames=10,dir=/events/20260716,cool=4
+```
+`cool` is the cooldown **remaining at the instant this was sent**, not the total. The burst
+has already consumed most of the window (cooldown is timed from detection, not from the end
+of the burst), so an app that counts the full `POST_DETECTION_COOLDOWN_MS` down from
+receiving `EVENT` would overstate the blind time by ~11 s. Count down from `cool`.
+
 The app increments the counter and can badge a "new capture available".
 
 ### Beam health push (unsolicited)

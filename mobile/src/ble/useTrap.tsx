@@ -19,6 +19,11 @@ interface TrapContextValue {
   detections: number;
   beamBlocked: boolean;
   lastEvent: DetectionEvent | null;
+  /** Mid-burst: the trap is capturing and loop() is blocked for ~11s. */
+  recording: boolean;
+  /** Epoch ms when the post-detection cooldown ends, or null. The trap ignores
+   *  beam breaks until then — a blind trap must not look like an idle one. */
+  cooldownUntil: number | null;
   wifi: WifiInfo | null;
   // directory browser
   path: string;
@@ -69,6 +74,8 @@ export function TrapProvider({ children }: { children: React.ReactNode }) {
   const [detections, setDetections] = useState(0);
   const [beamBlocked, setBeamBlocked] = useState(false);
   const [lastEvent, setLastEvent] = useState<DetectionEvent | null>(null);
+  const [recording, setRecording] = useState(false);
+  const [cooldownUntil, setCooldownUntil] = useState<number | null>(null);
   const [wifi, setWifi] = useState<WifiInfo | null>(null);
   const [path, setPath] = useState('/');
   const [entries, setEntries] = useState<FileEntry[]>([]);
@@ -84,6 +91,16 @@ export function TrapProvider({ children }: { children: React.ReactNode }) {
         case 'status':
           setStatus(msg.status);
           if (msg.status.detections != null) setDetections(msg.status.detections);
+          if (msg.status.recording != null) setRecording(msg.status.recording);
+          // Reconciles an app that connected mid-cooldown, with no EVENT to learn from.
+          if (msg.status.cooldown != null) {
+            setCooldownUntil(msg.status.cooldown > 0 ? Date.now() + msg.status.cooldown * 1000 : null);
+          }
+          break;
+        case 'recStart':
+          // Arrives when the burst begins; EVENT is ~11s behind it.
+          setRecording(true);
+          setDetections(msg.detections);
           break;
         case 'diag':
           setDiag(msg.diag);
@@ -101,6 +118,11 @@ export function TrapProvider({ children }: { children: React.ReactNode }) {
         case 'event':
           setDetections(msg.event.detections);
           setLastEvent(msg.event);
+          setRecording(false);
+          // cool= is the REMAINDER at send time, not the total — the burst already
+          // consumed most of the window, so counting the full duration from here
+          // would overstate the blind time by ~11s.
+          setCooldownUntil(msg.event.cooldown ? Date.now() + msg.event.cooldown * 1000 : null);
           break;
         case 'beam':
           setBeamBlocked(msg.blocked);
@@ -235,6 +257,7 @@ export function TrapProvider({ children }: { children: React.ReactNode }) {
   const value = useMemo<TrapContextValue>(
     () => ({
       state, status, diag, mem, sd, detections, beamBlocked, lastEvent, wifi,
+      recording, cooldownUntil,
       path, entries, listing, found, scanError, lastError, clearError,
       startScan, stopScan, connect, disconnect, refresh,
       list, cd, download, cancelDownload, del, reset, setTime,
@@ -242,6 +265,7 @@ export function TrapProvider({ children }: { children: React.ReactNode }) {
     }),
     [
       state, status, diag, mem, sd, detections, beamBlocked, lastEvent, wifi,
+      recording, cooldownUntil,
       path, entries, listing, found, scanError, lastError, clearError,
       startScan, stopScan, connect, disconnect, refresh,
       list, cd, download, cancelDownload, del, reset, setTime,

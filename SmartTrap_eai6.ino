@@ -185,7 +185,18 @@
 #define AUDIO_BITS           16
 
 // ── Post-detection cooldown ──────────────────────────────────────────────────
-#define POST_DETECTION_COOLDOWN_MS  60000
+// Blind time after a moth = this window, measured from the moment of DETECTION.
+// The ~10.8s JPEG burst (JPEG_BURST_COUNT * JPEG_BURST_INTERVAL_MS + warmup) runs
+// with the IR interrupt disabled and sits INSIDE this window, so the trap is idle
+// for roughly (this - 10.8s) once the burst finishes.
+//
+// Was 60000, and timed from the END of the burst — which stacked ~11s of recording
+// on top of the full 60s for ~71s blind per moth. That is a long time to ignore a
+// maize field, and it was invisible from the app.
+//
+// Must stay > RECORDING_DURATION or the window expires before the burst even ends,
+// and the cooldown stops doing anything at all.
+#define POST_DETECTION_COOLDOWN_MS  15000
 
 // ── Power Saving ─────────────────────────────────────────────────────────────
 #define ENABLE_SCHEDULED_SLEEP  false
@@ -276,13 +287,18 @@ String currentDir = "/";
 WebServer httpServer(80);
 bool wifiUp = false;
 
+// Defined below with the ISR, but the LCD status screen (further down) reads it —
+// declare it here rather than leaning on Arduino's auto-prototype generation.
+unsigned long cooldownRemainingS();
+
 // ============================================================================
 // DEBUG LCD — bench visibility (see DEBUG_LCD at the top)
 // ============================================================================
 // Deliberately dumb: no state machine, no scheduler, no refresh logic beyond a
-// 1 Hz tick from loop(). Three calls:
+// 1 Hz tick from loop(). Four calls:
 //   dbgLcdInit()          probe + init; safe to call with no LCD attached
 //   dbgLcd(l1, l2)        overwrite both lines (boot/one-shot messages)
+//   dbgLcdLine2(s)        overwrite line 2 only (burst progress)
 //   dbgLcdStatus()        the standing status screen
 // Every entry point no-ops when the display isn't found, so a trap with the LCD
 // unplugged behaves exactly as it does now. Compiled out entirely at DEBUG_LCD 0.
@@ -313,9 +329,20 @@ void dbgLcd(const String& l1, const String& l2) {
     lcd.setCursor(0, 1); lcd.print(l2.substring(0, 16));
 }
 
+// Overwrite line 2 only. captureJPEGBurst() blocks loop() for ~11s, so the 1 Hz
+// status tick is not running during a burst — the burst has to draw its own
+// progress or the display just freezes on the frame before it.
+void dbgLcdLine2(const String& s) {
+    if (!lcdOK) return;
+    char b[17];
+    snprintf(b, sizeof(b), "%-16s", s.substring(0, 16).c_str());
+    lcd.setCursor(0, 1);
+    lcd.print(b);
+}
+
 // Standing status screen.
 //   line 1: clock, or why we haven't got one
-//   line 2: detections / beam / BLE — what you actually want when you glance at it
+//   line 2: detections / state / BLE — what you actually want when you glance at it
 void dbgLcdStatus() {
     if (!lcdOK) return;
     char l1[20], l2[20];
@@ -330,9 +357,22 @@ void dbgLcdStatus() {
         snprintf(l1, sizeof(l1), "NO CLOCK-SETTIME");
     }
 
-    snprintf(l2, sizeof(l2), "D:%-4lu %s %-4s",
+    // 16 columns, no room for everything. The middle field earns its place by
+    // priority: a live cooldown beats the beam state, because "why isn't it
+    // counting?" is the question this display exists to answer. Beam state shows
+    // when there's nothing more urgent — which is exactly when it matters.
+    //   D:65  C:12 PAIR
+    //   D:65  BLK  adv
+    char state[8];
+    unsigned long cool = cooldownRemainingS();
+    if (isRecording)          snprintf(state, sizeof(state), "REC ");
+    else if (cool > 0)        snprintf(state, sizeof(state), "C:%-2lu", cool);
+    else if (beamBlockedWarning) snprintf(state, sizeof(state), "BLK ");
+    else                      snprintf(state, sizeof(state), "OK  ");
+
+    snprintf(l2, sizeof(l2), "D:%-4lu %-4s %-4s",
              detectionCount,
-             beamBlockedWarning ? "BLK" : "OK ",
+             state,
              bleConnected ? (bleEncrypted ? "PAIR" : "CONN") : "adv");
 
     // Overwrite in place instead of clear() — clear() makes the display visibly
@@ -343,6 +383,7 @@ void dbgLcdStatus() {
 #else
 inline void dbgLcdInit() {}
 inline void dbgLcd(const String&, const String&) {}
+inline void dbgLcdLine2(const String&) {}
 inline void dbgLcdStatus() {}
 #endif
 
@@ -402,6 +443,17 @@ void wifiStop();
 void httpHandleList();
 void httpHandleFile();
 void httpHandleEvents();
+
+// Seconds remaining in the post-detection cooldown; 0 when not cooling down.
+// One definition shared by the ISR's gate, the LCD, STATUS and the heartbeat, so
+// they cannot disagree about whether the trap is blind. Rounds up: reporting "0s"
+// while the ISR is still rejecting breaks is exactly the confusion this fixes.
+unsigned long cooldownRemainingS() {
+    if (!hasDetected) return 0;
+    unsigned long elapsed = millis() - lastDetectionTime;
+    if (elapsed >= POST_DETECTION_COOLDOWN_MS) return 0;
+    return (POST_DETECTION_COOLDOWN_MS - elapsed + 999) / 1000;
+}
 
 // ============================================================================
 // IR BEAM-BREAK ISR (debounce + cooldown)
@@ -815,6 +867,10 @@ int captureJPEGBurst(String eventDir, String timestamp) {
     for (int i = 0; i < JPEG_BURST_COUNT; i++) {
         unsigned long frameStart = millis();
 
+        // loop() is blocked for the whole burst, so the 1 Hz status tick isn't
+        // running — draw progress here or the LCD appears frozen for ~11s.
+        dbgLcdLine2("Frame " + String(i + 1) + "/" + String(JPEG_BURST_COUNT));
+
         camera_fb_t* fb = esp_camera_fb_get();
 
         if (!fb) {
@@ -869,8 +925,24 @@ void recordEvent() {
 
     detectionCount++;
 
+    // Cooldown is timed from HERE — the moment of detection — not from the end of
+    // the burst. captureJPEGBurst() below blocks for ~10.8s, so timing it from the
+    // end stacked the recording on top of the whole window (~71s blind at the old
+    // 60s). Timed from here, the burst is absorbed into it.
+    //
+    // Both writes stay inside the irInterruptDisable() bracket above, which is what
+    // keeps F14 honest: the ISR reads this pair, and it cannot observe a torn
+    // lastDetectionTime/hasDetected while the interrupt is masked. Keep them here.
+    lastDetectionTime = millis();
+    hasDetected = true;
+
     Serial.println("[REC] ================================================");
     Serial.printf("[REC] MOTH DETECTED! Count: %lu (4-beam system)\n", detectionCount);
+
+    // The phone is the interface, and the burst blocks loop() for ~11s — without
+    // this the app looks idle for the most interesting 11 seconds of the night.
+    bleSend("REC:START:" + String(detectionCount));
+    dbgLcd("** MOTH #" + String(detectionCount) + " **", "Capturing...");
 
     if (rtcOK) {
         DateTime now = rtc.now();
@@ -891,16 +963,17 @@ void recordEvent() {
 
     logDetection(datePath, timestamp, "", framesSaved);
 
-    // Push a live event to the app.
+    // Push a live event to the app. cool= is what's LEFT of the cooldown at this
+    // instant, not the total — the burst has already eaten most of the window, and
+    // the app needs the remainder to run an honest countdown.
     String evt = "EVENT:det=" + String(detectionCount) +
                  ",time=" + sensors.timestamp +
                  ",frames=" + String(framesSaved) +
-                 ",dir=" + datePath;
+                 ",dir=" + datePath +
+                 ",cool=" + String(cooldownRemainingS());
     bleSend(evt);
 
     isRecording = false;
-    lastDetectionTime = millis();
-    hasDetected = true;
 
     delay(500);
     irTriggered = false;
@@ -1082,8 +1155,21 @@ void initBLE() {
 
     NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
     adv->addServiceUUID(BLE_SERVICE_UUID);
-    adv->setName(DEVICE_NAME);
-    adv->enableScanResponse(true);   // 2.x rename of setScanResponse()
+
+    // ORDER MATTERS — enableScanResponse() must come BEFORE setName().
+    //
+    // 2.x's setName() only puts the name in the scan response if scan response is
+    // *already* enabled; otherwise it tries the 31-byte advertisement packet, which
+    // here holds flags (3 bytes) + a 128-bit service UUID (18 bytes) = 21, leaving
+    // 10. "SmartTrap_001" needs 15. It doesn't fit, setName() returns false, and the
+    // name is dropped — the device then advertises its UUID with NO NAME and is
+    // invisible to anyone looking for "SmartTrap_001". 1.4.x tolerated the reverse
+    // order; 2.x does not. Verified over the air: name was empty until this swap.
+    adv->enableScanResponse(true);            // 2.x rename of setScanResponse()
+    if (!adv->setName(DEVICE_NAME)) {         // returns bool — do NOT ignore it
+        Serial.println("[BLE] *** WARNING: advertised name was REJECTED — the trap will "
+                       "be nameless in scanners. Shorten DEVICE_NAME. ***");
+    }
     NimBLEDevice::startAdvertising();
 
     Serial.printf("[BLE] Advertising as \"%s\" (passkey %06d)\n", DEVICE_NAME, BLE_PASSKEY);
@@ -1191,7 +1277,11 @@ void cmdStatus() {
                ",time=" + time +
                ",sched=" + String(sched) +
                ",active=" + String(isActiveHours ? "YES" : "NO") +
-               ",det=" + String(detectionCount);
+               ",det=" + String(detectionCount) +
+               // An app that connects mid-cooldown has no EVENT to learn from, and
+               // a blind trap must not look like an idle one.
+               ",rec=" + String(isRecording ? "1" : "0") +
+               ",cool=" + String(cooldownRemainingS());
     bleSend(s);
 }
 
@@ -1606,14 +1696,10 @@ void loop() {
     static unsigned long lastHeartbeat = 0;
     if (millis() - lastHeartbeat > 30000) {
         lastHeartbeat = millis();
-        unsigned long cooldownRemaining = 0;
-        unsigned long now = millis();
-        if (hasDetected && now - lastDetectionTime < POST_DETECTION_COOLDOWN_MS)
-            cooldownRemaining = (POST_DETECTION_COOLDOWN_MS - (now - lastDetectionTime)) / 1000;
         Serial.printf("[HEARTBEAT] Det:%lu IRtrig:%lu Cooldown:%lus Beam:%s BLE:%s WiFi:%s\n",
             detectionCount,
             (unsigned long)irTransitionCount,
-            cooldownRemaining,
+            cooldownRemainingS(),   // was inline here; shared now, so it can't drift
             (digitalRead(IR_RECEIVER_PIN) == IR_BEAM_BROKEN_STATE) ? "Broken" : "Intact",
             bleConnected ? "conn" : "adv",
             wifiUp ? "up" : "off");
