@@ -100,9 +100,20 @@
 // ============================================================================
 
 // ── IR Detection (4-beam, dual-pin) ──────────────────────────────────────────
-#define IR_LED_PIN_1       43   // D6 — LEDs #1+#2 (38kHz PWM)
-#define IR_LED_PIN_2        1   // D0 — LEDs #3+#4 (38kHz PWM)
-#define IR_RECEIVER_PIN    44   // D7 — All 4 receivers (parallel)
+// Two independent beam groups, so a detection can say WHICH beams broke.
+//   group A: LEDs #1+#2 on D6  ->  receivers #1+#2 wired-OR onto D7
+//   group B: LEDs #3+#4 on D0  ->  receivers #3+#4 wired-OR onto D1
+#define IR_LED_PIN_1       43   // D6 — group A LEDs (38kHz PWM)
+#define IR_LED_PIN_2        1   // D0 — group B LEDs (38kHz PWM)
+#define IR_RECEIVER_PIN_A  44   // D7 — group A receivers (parallel)
+#define IR_RECEIVER_PIN_B   2   // D1 — group B receivers (parallel)
+//
+// NOT D8. On the XIAO ESP32S3 D8 = GPIO7 = SD_MMC_CLK (below) — the Sense board's
+// microSD lives on D8/D9/D10. A receiver there costs the card, and with it every
+// image and the CSV this feature exists to write.
+// NOT D2 either: D2 = GPIO3, an ESP32-S3 strapping pin (JTAG select) sampled at
+// reset. A receiver holding it low at boot is an intermittent nobody would find.
+// D1 = GPIO2 has no strapping role. D3 = GPIO4 is the other safe spare.
 
 // ── I2C Bus (RTC, + optional debug LCD) ──────────────────────────────────────
 #define I2C_SDA             5   // D4 — RTC (+ LCD if DEBUG_LCD)
@@ -189,6 +200,20 @@
 #define BEAM_HEALTH_CHECK_MS   5000
 #define IR_BEAM_BROKEN_STATE   LOW
 
+// After the first beam fires, how long to keep listening before recording, so the
+// OTHER beam gets a chance to report. A moth crosses two beams milliseconds apart,
+// not simultaneously — and recordEvent() disables the interrupt the moment it
+// starts, so without this window the second beam could never be seen and every
+// detection would log as single-beam. That would make the new column a very
+// convincing lie. Costs this much latency on every detection.
+#define IR_COINCIDENCE_MS      200
+
+// ── Detections CSV ───────────────────────────────────────────────────────────
+// `beams` records WHICH group broke: AB (both), A, or B. Bump the header whenever
+// the columns change — migrateDetectionsCsv() compares against it and rotates.
+#define DETECTIONS_CSV      "/logs/detections.csv"
+#define DETECTIONS_CSV_HDR  "timestamp,detection_num,event_dir,burst_timestamp,frames,audio_file,beams"
+
 // ── Scheduled Daily Photo ────────────────────────────────────────────────────
 #define DAILY_PHOTO_HOUR    8
 #define DAILY_PHOTO_HOUR_2  -1
@@ -259,8 +284,17 @@ bool lcdOK = false;
 bool rtcOK = false;
 bool cameraOK = false, micOK = false, sdOK = false;
 
-volatile bool irTriggered = false;
+volatile bool irTriggered = false;          // either group fired — drives loop()
 volatile unsigned long lastIRTime = 0;
+// Which group fired, latched per detection and cleared when the event is recorded.
+// Both ISRs write these; loop() reads and clears them inside the coincidence window.
+volatile bool irTriggeredA = false;
+volatile bool irTriggeredB = false;
+// Debounce is per group: the two beams are independent sensors, and sharing one
+// timestamp would let a break on A swallow a genuine break on B 10ms later —
+// silently turning a both-beams event into a single-beam one.
+volatile unsigned long lastIRTimeA = 0;
+volatile unsigned long lastIRTimeB = 0;
 volatile unsigned long lastDetectionTime = 0;
 // volatile because irBeamBreakISR() reads this to enforce the post-detection
 // cooldown, while loop() and cmdReset() write it. cmdReset() is the live race:
@@ -476,14 +510,16 @@ void initComponents();
 void initCamera();
 void initMicrophone();
 void initSDCard();
+void migrateDetectionsCsv();
 void restoreDetectionCount();
-void recordEvent();
+void recordEvent(bool beamA, bool beamB);
 int  captureJPEGBurst(String eventDir, String timestamp);
-void logDetection(String eventDir, String timestamp, String audioPath, int framesCaptured);
+void logDetection(String eventDir, String timestamp, String audioPath, int framesCaptured, const String& beams);
 void logBeamWarning(String event);
 void checkBeamHealth();
 void checkAndTakeDailyPhoto();
 void logDailyPhoto(String path, DateTime now);
+bool irBeamBrokenNow();
 void irLedOn();
 void irLedOff();
 void irInterruptEnable();
@@ -583,14 +619,31 @@ unsigned long cooldownRemainingS() {
 // IR BEAM-BREAK ISR (debounce + cooldown)
 // ============================================================================
 
-void IRAM_ATTR irBeamBreakISR() {
+// One body, two instances. Kept as a single inlined helper so the two beams cannot
+// drift apart in their debounce or cooldown behaviour — if they did, "both fired"
+// would start meaning something different for A than for B.
+// "Is a beam broken right now?" — either group counts. Health, DIAG and the
+// heartbeat all ask this, and all of them mean "is anything obstructed", not
+// "is group A obstructed".
+bool irBeamBrokenNow() {
+    return digitalRead(IR_RECEIVER_PIN_A) == IR_BEAM_BROKEN_STATE ||
+           digitalRead(IR_RECEIVER_PIN_B) == IR_BEAM_BROKEN_STATE;
+}
+
+static inline void IRAM_ATTR irBeamBreak(volatile unsigned long& lastForThisBeam,
+                                         volatile bool& triggeredForThisBeam) {
     unsigned long now = millis();
-    if (now - lastIRTime < IR_DEBOUNCE_MS) return;
+    if (now - lastForThisBeam < IR_DEBOUNCE_MS) return;
     if (hasDetected && now - lastDetectionTime < cooldownWindowMs) return;
-    irTriggered = true;
+    lastForThisBeam = now;
+    triggeredForThisBeam = true;
+    irTriggered = true;          // "something fired" — what loop() waits on
     lastIRTime = now;
     irTransitionCount++;
 }
+
+void IRAM_ATTR irBeamBreakISR_A() { irBeamBreak(lastIRTimeA, irTriggeredA); }
+void IRAM_ATTR irBeamBreakISR_B() { irBeamBreak(lastIRTimeB, irTriggeredB); }
 
 // ============================================================================
 // IR LED PWM CONTROL (DUAL PIN — D6 + D0)
@@ -620,13 +673,15 @@ void irLedOff() {
 // ============================================================================
 
 void irInterruptEnable() {
-    attachInterrupt(digitalPinToInterrupt(IR_RECEIVER_PIN), irBeamBreakISR, FALLING);
-    Serial.println("[IR] Interrupt enabled (FALLING edge, 4 receivers on D7)");
+    attachInterrupt(digitalPinToInterrupt(IR_RECEIVER_PIN_A), irBeamBreakISR_A, FALLING);
+    attachInterrupt(digitalPinToInterrupt(IR_RECEIVER_PIN_B), irBeamBreakISR_B, FALLING);
+    Serial.println("[IR] Interrupts enabled (FALLING) — group A on D7, group B on D1");
 }
 
 void irInterruptDisable() {
-    detachInterrupt(digitalPinToInterrupt(IR_RECEIVER_PIN));
-    Serial.println("[IR] Interrupt disabled");
+    detachInterrupt(digitalPinToInterrupt(IR_RECEIVER_PIN_A));
+    detachInterrupt(digitalPinToInterrupt(IR_RECEIVER_PIN_B));
+    Serial.println("[IR] Interrupts disabled");
 }
 
 // ============================================================================
@@ -637,7 +692,7 @@ void checkBeamHealth() {
     if (millis() - lastBeamHealthCheck < BEAM_HEALTH_CHECK_MS) return;
     lastBeamHealthCheck = millis();
 
-    bool beamBroken = (digitalRead(IR_RECEIVER_PIN) == IR_BEAM_BROKEN_STATE);
+    bool beamBroken = irBeamBrokenNow();
 
     if (beamBroken) {
         if (beamBlockedSince == 0) {
@@ -669,7 +724,7 @@ void logBeamWarning(String event) {
     File logFile = SD_MMC.open(logPath, FILE_APPEND);
     if (logFile) {
         if (newFile) logFile.println("timestamp,event,ir_receiver_state");
-        bool broken = (digitalRead(IR_RECEIVER_PIN) == IR_BEAM_BROKEN_STATE);
+        bool broken = irBeamBrokenNow();
         logFile.printf("%s,%s,%s\n", getTimestamp().c_str(), event.c_str(),
             broken ? "BROKEN" : "INTACT");
         logFile.close();
@@ -792,7 +847,8 @@ void setup() {
     initComponents();
     initBLE();
 
-    pinMode(IR_RECEIVER_PIN, INPUT_PULLUP);
+    pinMode(IR_RECEIVER_PIN_A, INPUT_PULLUP);
+    pinMode(IR_RECEIVER_PIN_B, INPUT_PULLUP);
 
     if (isWithinActiveHours()) {
         irLedOn();
@@ -816,7 +872,7 @@ void setup() {
 
     if (isActiveHours) {
         delay(500);
-        bool beamOK = (digitalRead(IR_RECEIVER_PIN) != IR_BEAM_BROKEN_STATE);
+        bool beamOK = !irBeamBrokenNow();
         if (!beamOK) {
             Serial.println("[IR] WARNING: Beam NOT detected at startup!");
         } else {
@@ -879,6 +935,7 @@ void initComponents() {
     dbgLcd("Booting...", rtcOK ? "RTC ok" : "RTC INVALID");
     initSDCard();
     dbgLcd("Booting...", sdOK ? "SD ok" : "SD FAIL");
+    migrateDetectionsCsv();      // must precede the count — it moves rows into the base
     restoreDetectionCount();
     dbgLcd("Booting...", "camera...");
     initCamera();
@@ -899,9 +956,64 @@ void initSDCard() {
     } else Serial.println("FAIL");
 }
 
+// Rotate the log when its columns change. Called once at boot, before the count is
+// restored.
+//
+// The alternative — appending 7-field rows under the old 6-field header — yields a
+// CSV that pandas rejects outright, which is a poor way to discover a schema change
+// six months of fieldwork later. Rewriting the file in place is worse: a season's
+// log is megabytes, and a rewrite that dies halfway takes the data with it.
+void migrateDetectionsCsv() {
+    if (!sdOK || usbMscMode) return;
+    if (!SD_MMC.exists(DETECTIONS_CSV)) return;
+
+    File f = SD_MMC.open(DETECTIONS_CSV, FILE_READ);
+    if (!f) return;
+    String hdr = f.readStringUntil('\n');
+    hdr.trim();
+    if (hdr == DETECTIONS_CSV_HDR) { f.close(); return; }    // already current
+
+    unsigned long rows = 0;
+    while (f.available()) {
+        String l = f.readStringUntil('\n');
+        if (l.length() > 0) rows++;
+    }
+    f.close();
+
+    String archive;
+    for (int i = 1; ; i++) {
+        archive = "/logs/detections_v" + String(i) + ".csv";
+        if (!SD_MMC.exists(archive)) break;                  // never clobber an archive
+    }
+    if (!SD_MMC.rename(DETECTIONS_CSV, archive)) {
+        Serial.println("[CSV] *** rename failed — leaving the log alone rather than mixing schemas ***");
+        return;
+    }
+
+    // THE COUNT MUST SURVIVE THIS. detectionCount is derived from the CSV's line
+    // count (F10), so a fresh file would restore as 0 and silently erase every
+    // detection the trap has ever reported — the one number it exists to produce.
+    // Carry the archived rows forward in NVS as a base.
+    prefs.begin("smarttrap", false);
+    unsigned long base = prefs.getULong("detbase", 0) + rows;
+    prefs.putULong("detbase", base);
+    prefs.end();
+
+    Serial.printf("[CSV] schema changed: archived %lu rows to %s (count base now %lu)\n",
+                  rows, archive.c_str(), base);
+}
+
 void restoreDetectionCount() {
     if (!sdOK) return;
-    File file = SD_MMC.open("/logs/detections.csv", FILE_READ);
+
+    // Rows archived by past schema migrations. Still counting lines rather than
+    // reading the last detection_num (F10 is open), but the base is what stops a
+    // rotation from resetting the total to zero.
+    prefs.begin("smarttrap", true);
+    unsigned long base = prefs.getULong("detbase", 0);
+    prefs.end();
+
+    File file = SD_MMC.open(DETECTIONS_CSV, FILE_READ);
     if (file) {
         unsigned long lineCount = 0;
         bool firstLine = true;
@@ -911,11 +1023,12 @@ void restoreDetectionCount() {
             if (line.length() > 0) lineCount++;
         }
         file.close();
-        detectionCount = lineCount;
-        Serial.printf("[SD] Detection count from CSV: %lu\n", detectionCount);
+        detectionCount = base + lineCount;
+        Serial.printf("[SD] Detection count: %lu (%lu in current CSV + %lu archived)\n",
+                      detectionCount, lineCount, base);
     } else {
-        detectionCount = 0;
-        Serial.println("[SD] No detections.csv found - count = 0");
+        detectionCount = base;
+        Serial.printf("[SD] No current detections.csv — count = %lu (archived)\n", detectionCount);
     }
 }
 
@@ -1090,7 +1203,7 @@ int captureJPEGBurst(String eventDir, String timestamp) {
 // RECORD EVENT
 // ============================================================================
 
-void recordEvent() {
+void recordEvent(bool beamA, bool beamB) {
     if (!sdOK) { Serial.println("[REC] SD card not available"); return; }
     // F8, defence in depth. loop() already returns before reaching us in MSC mode,
     // so this is unreachable today — it is here because "the caller checks" is
@@ -1138,7 +1251,13 @@ void recordEvent() {
 
     int framesSaved = captureJPEGBurst(datePath, timestamp);
 
-    logDetection(datePath, timestamp, "", framesSaved);
+    // "AB" both groups, "A"/"B" one only. Never empty: recordEvent is only reached
+    // from a beam break, so a blank here would mean the latch was lost — and a blank
+    // field silently reads as missing data rather than as a bug.
+    String beams = String(beamA ? "A" : "") + String(beamB ? "B" : "");
+    if (beams.length() == 0) beams = "?";
+
+    logDetection(datePath, timestamp, "", framesSaved, beams);
 
     // Push a live event to the app. cool= is what's LEFT of the cooldown at this
     // instant, not the total — the burst has already eaten most of the window, and
@@ -1159,17 +1278,17 @@ void recordEvent() {
     Serial.println("[REC] ================================================");
 }
 
-void logDetection(String eventDir, String timestamp, String audioPath, int frameCount) {
+void logDetection(String eventDir, String timestamp, String audioPath, int frameCount, const String& beams) {
     if (!sdOK || usbMscMode) return;   // F8: never write under a mounted host
-    String logPath = "/logs/detections.csv";
+    String logPath = DETECTIONS_CSV;
     bool newFile = !SD_MMC.exists(logPath);
     File logFile = SD_MMC.open(logPath, FILE_APPEND);
     if (logFile) {
         if (newFile) {
-            logFile.println("timestamp,detection_num,event_dir,burst_timestamp,frames,audio_file");
+            logFile.println(DETECTIONS_CSV_HDR);
         }
         String row = sensors.timestamp + "," + String(detectionCount) + ",";
-        row += eventDir + "," + timestamp + "," + String(frameCount) + "," + audioPath;
+        row += eventDir + "," + timestamp + "," + String(frameCount) + "," + audioPath + "," + beams;
         logFile.println(row);
         logFile.close();
         Serial.println("[LOG] Detection logged to CSV");
@@ -1555,7 +1674,7 @@ void cmdDiag() {
                ",sd=" + String(sdOK ? "OK" : "FAIL") +
                ",rtc=" + String(rtcOK ? "OK" : "FAIL") +
                ",ble=OK" +
-               ",ir=" + String((digitalRead(IR_RECEIVER_PIN) == IR_BEAM_BROKEN_STATE) ? "BLOCKED" : "CLEAR");
+               ",ir=" + String(irBeamBrokenNow() ? "BLOCKED" : "CLEAR");
     bleSend(d);
 
     String m = "MEMORY:heap=" + String(ESP.getFreeHeap() / 1024) + "KB" +
@@ -1965,8 +2084,20 @@ void loop() {
 
     if (isWithinActiveHours()) {
         if (irTriggered && !isRecording) {
+            // Hold for the coincidence window with the interrupts STILL ARMED, so the
+            // second beam can report. A moth crosses A and B milliseconds apart;
+            // recordEvent() disables the interrupt on entry, so going straight there
+            // would mean the beam that happened to fire second was never recorded and
+            // every event logged as single-beam.
+            unsigned long t0 = millis();
+            while (millis() - t0 < IR_COINCIDENCE_MS) delay(5);
+
+            // Snapshot and clear together. Anything arriving after this belongs to the
+            // next detection, not this one.
+            bool a = irTriggeredA, b = irTriggeredB;
+            irTriggeredA = irTriggeredB = false;
             irTriggered = false;
-            recordEvent();
+            recordEvent(a, b);
         }
         checkBeamHealth();
         checkAndTakeDailyPhoto();
@@ -1991,7 +2122,7 @@ void loop() {
             detectionCount,
             (unsigned long)irTransitionCount,
             cooldownRemainingS(),   // was inline here; shared now, so it can't drift
-            (digitalRead(IR_RECEIVER_PIN) == IR_BEAM_BROKEN_STATE) ? "Broken" : "Intact",
+            irBeamBrokenNow() ? "Broken" : "Intact",
             bleConnected ? "conn" : "adv",
             wifiUp ? "up" : "off");
     }
