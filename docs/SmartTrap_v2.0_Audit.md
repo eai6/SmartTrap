@@ -1205,6 +1205,28 @@ against the size `FILE_START` advertised and **rejects rather than saving** on m
 That check is what turned this from invisible into a one-line reproduction. **It converts
 silent corruption into a loud failure; it does not fix the transfer.**
 
+**Scope decision — 2026-07-16, by the maintainer:** the **Files tab is removed from the app**
+rather than shipping a download button that returns quietly-corrupt CSVs. Bulk offload is
+**wired USB** (Settings → USB drive mode) until F23 is fixed. The BLE client layer and the
+`LIST`/`GET`/`DELETE`/`WIFI` firmware commands are left intact — the protocol doc still
+describes them, and the tab reconnects to them once the transfer is trustworthy. This is a
+containment measure, not a fix: **F23 stays open and CRITICAL**, and it now also blocks the
+feature's return.
+
+> **This moves the data path onto F8, which is also unfixed and also CRITICAL.** USB Mass
+> Storage races with the device's own FATFS writes — the trap keeps detecting while mounted,
+> so a burst mid-copy can cross-link clusters or leave the card unmountable. F23 loses *some
+> bytes*; **F8 can lose the whole card.** The USB path additionally carries **F12** and
+> **F13**, and — worth saying plainly — **has never been tested**. The fallback is currently
+> less proven than the thing it replaces.
+>
+> Mitigations, in order of preference:
+> 1. **Fix F8** before relying on USB offload. It is the natural next job.
+> 2. **Pull the SD card and use a card reader.** Zero firmware involved — no F8, no F12/F13,
+>    no F23. The safest way to get data off the trap today, and it needs no code at all.
+> 3. Copy only when the beam isn't being triggered, and eject before unplugging. The app now
+>    says this at the point of use, which is a warning, not a fix.
+
 **Fix (firmware, not yet done) — pick one:**
 1. **Respect the return value.** `while (!bleNotifyCh->notify()) { delay(2); }` with a retry
    bound, so a full queue causes back-pressure instead of loss. Smallest change that makes

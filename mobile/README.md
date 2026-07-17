@@ -11,10 +11,24 @@ phone (iOS + Android).
 - **Dashboard** — live moth count, device time, active/sleep mode, component
   health (camera, mic, SD, RTC, BLE, IR beam), storage, and memory. Receives
   live `EVENT:` pushes when a moth is detected.
-- **Files** — browse the SD card, download CSV logs and images over BLE, and
-  raise the trap's **WiFi hotspot** for fast bulk image download.
-- **Settings** — sync the RTC to phone time, start USB drive mode, and reset the
-  device data.
+- **Settings** — sync the RTC to phone time, start USB drive mode for wired data
+  offload, and reset the device data.
+
+> ### Data offload is wired USB, not Bluetooth
+>
+> **The Files tab is removed** pending audit finding **F23**. BLE download silently
+> loses chunks: `bleSend` ignores `notify()`'s return value, so `/logs/detections.csv`
+> (3,903 bytes on the card) came back as 2,866 bytes on one attempt and 3,416 on the
+> next — and the app called both a success. The truncated file still parsed as clean
+> CSV, so nothing looked wrong. A download button that returns quietly-corrupt data is
+> worse than no download button.
+>
+> Until F23 is fixed, get data off with **Settings → Start USB drive mode** and copy
+> over the cable, or read the SD card directly in a card reader.
+>
+> Note **F8** is also open: the trap keeps recording while mounted over USB, so copy
+> when the beam isn't being triggered. Pulling the card and using a reader avoids that
+> race entirely and is the safest option today.
 
 The wire protocol is documented in
 [`../docs/SmartTrap_v2.0_BLE_Protocol.md`](../docs/SmartTrap_v2.0_BLE_Protocol.md).
@@ -39,7 +53,8 @@ mobile/
     screens/
       ScanScreen.tsx      discover & connect
       DashboardScreen.tsx live status + count
-      FilesScreen.tsx     SD browser, BLE download, WiFi handoff
+                          (FilesScreen.tsx removed — see F23 above;
+                           restore: git show 6c7461e:mobile/src/screens/FilesScreen.tsx)
       SettingsScreen.tsx  clock sync, USB, reset
     components/ui.tsx     shared UI primitives
     theme.ts              colors

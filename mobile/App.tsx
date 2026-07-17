@@ -4,15 +4,23 @@ import { StatusBar } from 'expo-status-bar';
 import { TrapProvider, useTrap } from './src/ble/useTrap';
 import ScanScreen from './src/screens/ScanScreen';
 import DashboardScreen from './src/screens/DashboardScreen';
-import FilesScreen from './src/screens/FilesScreen';
 import SettingsScreen from './src/screens/SettingsScreen';
 import { theme } from './src/theme';
 
-type Tab = 'dashboard' | 'files' | 'settings';
+// The Files tab (BLE browse/download + WiFi handoff) is REMOVED pending F23:
+// bleSend ignores notify()'s return, so downloads silently lose chunks —
+// /logs/detections.csv is 3903 bytes on the card and arrived as 2866 then 3416 on
+// two attempts, and the app reported success both times. Shipping a download button
+// that returns quietly-corrupt CSVs is worse than shipping no download button.
+// Bulk offload is wired USB (Settings) until F23 is fixed. Restore with:
+//   git show 6c7461e:mobile/src/screens/FilesScreen.tsx
+// The BLE client layer (TrapClient.downloadFile, useTrap.list/cd/download, the
+// protocol's LIST/GET/DELETE/WIFI commands) is deliberately left intact — it still
+// mirrors docs/SmartTrap_v2.0_BLE_Protocol.md and is what the tab reconnects to.
+type Tab = 'dashboard' | 'settings';
 
 const TABS: { key: Tab; label: string; icon: string }[] = [
   { key: 'dashboard', label: 'Dashboard', icon: '📊' },
-  { key: 'files', label: 'Files', icon: '📁' },
   { key: 'settings', label: 'Settings', icon: '⚙️' },
 ];
 
@@ -29,7 +37,6 @@ function Main() {
     <View style={{ flex: 1 }}>
       <View style={{ flex: 1 }}>
         {tab === 'dashboard' && <DashboardScreen />}
-        {tab === 'files' && <FilesScreen />}
         {tab === 'settings' && <SettingsScreen />}
       </View>
       <View style={styles.tabBar}>
