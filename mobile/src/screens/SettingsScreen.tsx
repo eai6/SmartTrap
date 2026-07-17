@@ -139,6 +139,41 @@ export default function SettingsScreen() {
         )}
       </Card>
 
+      <Card title="Receiver groups">
+        {config ? (
+          <>
+            <Text style={styles.hint}>
+              Group A: LEDs on D6 → receivers on D7. Group B: LEDs on D0 → receivers on D1. If one group's LED or
+              receiver fails it can trigger continuously and bury the real count — switch it off here. Check "Recent
+              detections" on the Dashboard to see which group is misbehaving. Takes effect immediately, no restart.
+            </Text>
+            <View style={styles.beamRow}>
+              <Text style={styles.label}>Group A (D7)</Text>
+              <Button
+                title={config.beamA ? 'Disable' : 'Enable'}
+                variant={config.beamA ? 'danger' : 'secondary'}
+                onPress={() => apply('beama', config.beamA ? '0' : '1')}
+              />
+            </View>
+            <View style={styles.beamRow}>
+              <Text style={styles.label}>Group B (D1)</Text>
+              <Button
+                title={config.beamB ? 'Disable' : 'Enable'}
+                variant={config.beamB ? 'danger' : 'secondary'}
+                onPress={() => apply('beamb', config.beamB ? '0' : '1')}
+              />
+            </View>
+            {!config.beamA || !config.beamB ? (
+              <Text style={styles.warn}>
+                Running on one group only — anything crossing the disabled beam alone is not counted.
+              </Text>
+            ) : (
+              <Text style={styles.hint}>Both groups active. One must always stay on.</Text>
+            )}
+          </>
+        ) : null}
+      </Card>
+
       <Card title="Identity">
         {config ? (
           <>
@@ -235,6 +270,7 @@ const styles = StyleSheet.create({
   noteText: { color: theme.accent, fontWeight: '700' },
   label: { color: theme.text, fontWeight: '700', marginBottom: 6 },
   row: { flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 6 },
+  beamRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 10 },
   input: {
     flex: 1,
     color: theme.text,

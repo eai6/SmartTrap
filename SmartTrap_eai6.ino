@@ -325,7 +325,12 @@ struct TrapConfig {
     int    cooldownS;       // post-detection blind window, from the moment of detection
     String name;            // BLE advertised name + WiFi SoftAP SSID
     int    passkey;         // 6-digit BLE pairing passkey
-} cfg = { DEFAULT_BURST_COUNT, DEFAULT_COOLDOWN_S, DEFAULT_DEVICE_NAME, DEFAULT_PASSKEY };
+    // Per-group kill switches. A dead LED or failing receiver chatters and buries the
+    // real count in junk; this is the way to silence it from the app without driving
+    // out to the trap. At least one group must stay on — see cmdSet.
+    bool   beamA;           // group A: LEDs D6 -> receivers D7
+    bool   beamB;           // group B: LEDs D0 -> receivers D1
+} cfg = { DEFAULT_BURST_COUNT, DEFAULT_COOLDOWN_S, DEFAULT_DEVICE_NAME, DEFAULT_PASSKEY, true, true };
 
 // What the ISR actually compares against. cfg.cooldownS is the operator's value, in
 // the unit they think in; this is the derived one, mirrored on every config change.
@@ -573,6 +578,8 @@ void cfgLoad() {
     cfg.cooldownS  = prefs.getInt("cool", DEFAULT_COOLDOWN_S);
     cfg.name       = prefs.getString("name", DEFAULT_DEVICE_NAME);
     cfg.passkey    = prefs.getInt("passkey", DEFAULT_PASSKEY);
+    cfg.beamA      = prefs.getBool("beamA", true);
+    cfg.beamB      = prefs.getBool("beamB", true);
     prefs.end();
     cfgSyncDerived();
 
@@ -584,14 +591,17 @@ void cfgLoad() {
     if (cfg.cooldownS < CFG_COOLDOWN_MIN_S || cfg.cooldownS > CFG_COOLDOWN_MAX_S) cfg.cooldownS = DEFAULT_COOLDOWN_S;
     if (cfg.name.length() == 0 || cfg.name.length() > CFG_NAME_MAX) cfg.name = DEFAULT_DEVICE_NAME;
     if (cfg.passkey < 0 || cfg.passkey > 999999) cfg.passkey = DEFAULT_PASSKEY;
+    // A trap with both groups off is deaf and says nothing about it. Never boot that way.
+    if (!cfg.beamA && !cfg.beamB) { cfg.beamA = cfg.beamB = true; Serial.println("[CFG] both beam groups were off — re-enabling both"); }
 
     if (cfgApplyCooldownFloor()) {
         Serial.printf("[CFG] cooldown raised to %ds to cover a %d-frame burst\n",
                       cfg.cooldownS, cfg.burstCount);
     }
     cfgSyncDerived();
-    Serial.printf("[CFG] name=%s burst=%d cool=%ds passkey=%06d\n",
-                  cfg.name.c_str(), cfg.burstCount, cfg.cooldownS, cfg.passkey);
+    Serial.printf("[CFG] name=%s burst=%d cool=%ds passkey=%06d beams=%s%s\n",
+                  cfg.name.c_str(), cfg.burstCount, cfg.cooldownS, cfg.passkey,
+                  cfg.beamA ? "A" : "-", cfg.beamB ? "B" : "-");
 }
 
 void cfgSave() {
@@ -600,6 +610,8 @@ void cfgSave() {
     prefs.putInt("cool", cfg.cooldownS);
     prefs.putString("name", cfg.name);
     prefs.putInt("passkey", cfg.passkey);
+    prefs.putBool("beamA", cfg.beamA);
+    prefs.putBool("beamB", cfg.beamB);
     prefs.end();
 }
 
@@ -626,8 +638,12 @@ unsigned long cooldownRemainingS() {
 // heartbeat all ask this, and all of them mean "is anything obstructed", not
 // "is group A obstructed".
 bool irBeamBrokenNow() {
-    return digitalRead(IR_RECEIVER_PIN_A) == IR_BEAM_BROKEN_STATE ||
-           digitalRead(IR_RECEIVER_PIN_B) == IR_BEAM_BROKEN_STATE;
+    // Only enabled groups count. A group is usually disabled BECAUSE it is stuck
+    // reporting "broken" — letting it keep driving beam health would leave the app
+    // showing BEAM:BLOCKED forever and defeat the point of the switch.
+    if (cfg.beamA && digitalRead(IR_RECEIVER_PIN_A) == IR_BEAM_BROKEN_STATE) return true;
+    if (cfg.beamB && digitalRead(IR_RECEIVER_PIN_B) == IR_BEAM_BROKEN_STATE) return true;
+    return false;
 }
 
 static inline void IRAM_ATTR irBeamBreak(volatile unsigned long& lastForThisBeam,
@@ -650,12 +666,19 @@ void IRAM_ATTR irBeamBreakISR_B() { irBeamBreak(lastIRTimeB, irTriggeredB); }
 // ============================================================================
 
 void irLedOn() {
-    ledcAttach(IR_LED_PIN_1, IR_PWM_FREQUENCY, IR_PWM_RESOLUTION);
-    ledcWrite(IR_LED_PIN_1, IR_PWM_DUTY);
-    ledcAttach(IR_LED_PIN_2, IR_PWM_FREQUENCY, IR_PWM_RESOLUTION);
-    ledcWrite(IR_LED_PIN_2, IR_PWM_DUTY);
+    // A disabled group's LEDs stay dark. If the emitter is the fault, leaving it lit
+    // keeps feeding whatever is misbehaving — and it is wasted current besides.
+    if (cfg.beamA) {
+        ledcAttach(IR_LED_PIN_1, IR_PWM_FREQUENCY, IR_PWM_RESOLUTION);
+        ledcWrite(IR_LED_PIN_1, IR_PWM_DUTY);
+    }
+    if (cfg.beamB) {
+        ledcAttach(IR_LED_PIN_2, IR_PWM_FREQUENCY, IR_PWM_RESOLUTION);
+        ledcWrite(IR_LED_PIN_2, IR_PWM_DUTY);
+    }
     irPWMActive = true;
-    Serial.printf("[IR] LEDs ON — D6 + D0, 38kHz PWM, duty=%d/255 (%.0f%%)\n",
+    Serial.printf("[IR] LEDs ON — %s%s, 38kHz PWM, duty=%d/255 (%.0f%%)\n",
+        cfg.beamA ? "D6 " : "", cfg.beamB ? "D0" : "",
         IR_PWM_DUTY, (IR_PWM_DUTY / 255.0) * 100);
 }
 
@@ -673,9 +696,12 @@ void irLedOff() {
 // ============================================================================
 
 void irInterruptEnable() {
-    attachInterrupt(digitalPinToInterrupt(IR_RECEIVER_PIN_A), irBeamBreakISR_A, FALLING);
-    attachInterrupt(digitalPinToInterrupt(IR_RECEIVER_PIN_B), irBeamBreakISR_B, FALLING);
-    Serial.println("[IR] Interrupts enabled (FALLING) — group A on D7, group B on D1");
+    // A disabled group gets no interrupt at all — that is what makes the switch
+    // effective against a receiver chattering thousands of edges a minute.
+    if (cfg.beamA) attachInterrupt(digitalPinToInterrupt(IR_RECEIVER_PIN_A), irBeamBreakISR_A, FALLING);
+    if (cfg.beamB) attachInterrupt(digitalPinToInterrupt(IR_RECEIVER_PIN_B), irBeamBreakISR_B, FALLING);
+    Serial.printf("[IR] Interrupts enabled (FALLING) — %s%s\n",
+        cfg.beamA ? "group A on D7 " : "", cfg.beamB ? "group B on D1" : "");
 }
 
 void irInterruptDisable() {
@@ -1266,7 +1292,8 @@ void recordEvent(bool beamA, bool beamB) {
                  ",time=" + sensors.timestamp +
                  ",frames=" + String(framesSaved) +
                  ",dir=" + datePath +
-                 ",cool=" + String(cooldownRemainingS());
+                 ",cool=" + String(cooldownRemainingS()) +
+                 ",beams=" + beams;
     bleSend(evt);
 
     isRecording = false;
@@ -1570,7 +1597,9 @@ void cmdConfig() {
                ",cool=" + String(cfg.cooldownS) +
                ",coolmin=" + String(cfgCooldownFloorS(cfg.burstCount)) +
                ",passkey=" + String(cfg.passkey) +
-               ",burstms=" + String(JPEG_BURST_INTERVAL_MS);
+               ",burstms=" + String(JPEG_BURST_INTERVAL_MS) +
+               ",beama=" + String(cfg.beamA ? 1 : 0) +
+               ",beamb=" + String(cfg.beamB ? 1 : 0);
     bleSend(s);
 }
 
@@ -1616,6 +1645,22 @@ void cmdSet(const String& body) {
             if (!isDigit(val[i])) { bleSend("ERROR:PasskeyFormat"); return; }
         cfg.passkey = val.toInt();
         needsReboot = true;      // set once, at NimBLE init
+
+    } else if (key == "beama" || key == "beamb") {
+        bool on = (val == "1" || val == "true" || val == "on");
+        bool isA = (key == "beama");
+        // Refuse to switch off the last one. A trap with no beams is deaf, and worse,
+        // deaf *quietly* — it would sit there reporting a healthy zero all night.
+        if (!on && (isA ? !cfg.beamB : !cfg.beamA)) { bleSend("ERROR:NeedOneBeam"); return; }
+        if (isA) cfg.beamA = on; else cfg.beamB = on;
+
+        // Apply NOW, not on reboot. The reason to disable a group is that it is
+        // chattering right this minute; a switch that needs a restart to take hold is
+        // no use to someone watching junk detections stack up.
+        irInterruptDisable();
+        irLedOff();
+        if (isWithinActiveHours() && !usbMscMode) { irLedOn(); irInterruptEnable(); }
+        note = String("beam ") + (isA ? "A" : "B") + (on ? " enabled" : " disabled") + " — took effect now";
 
     } else {
         bleSend("ERROR:UnknownKey");
@@ -1664,7 +1709,10 @@ void cmdStatus() {
                // F8: usb=1 means detection is STOPPED while the host holds the card.
                // The single most important thing to say about a trap that isn't
                // counting, and the operator cannot see the cable from the app.
-               ",usb=" + String(usbMscMode ? "1" : "0");
+               ",usb=" + String(usbMscMode ? "1" : "0") +
+               // Which groups are live. A trap running on one beam still counts, but
+               // it is a degraded state the operator chose — and must keep seeing.
+               ",beams=" + String(cfg.beamA ? "A" : "") + String(cfg.beamB ? "B" : "");
     bleSend(s);
 }
 

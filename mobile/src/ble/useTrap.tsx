@@ -19,6 +19,10 @@ interface TrapContextValue {
   detections: number;
   beamBlocked: boolean;
   lastEvent: DetectionEvent | null;
+  /** Most recent detections, newest first — kept in memory only (the trap's CSV is
+   *  the record of truth). This is the evidence for spotting a faulty beam group:
+   *  a run of single-group hits names the culprit. */
+  recentEvents: DetectionEvent[];
   /** Mid-burst: the trap is capturing and loop() is blocked for ~11s. */
   recording: boolean;
   /** Epoch ms when the post-detection cooldown ends, or null. The trap ignores
@@ -82,6 +86,7 @@ export function TrapProvider({ children }: { children: React.ReactNode }) {
   const [detections, setDetections] = useState(0);
   const [beamBlocked, setBeamBlocked] = useState(false);
   const [lastEvent, setLastEvent] = useState<DetectionEvent | null>(null);
+  const [recentEvents, setRecentEvents] = useState<DetectionEvent[]>([]);
   const [recording, setRecording] = useState(false);
   const [cooldownUntil, setCooldownUntil] = useState<number | null>(null);
   const [wifi, setWifi] = useState<WifiInfo | null>(null);
@@ -128,6 +133,9 @@ export function TrapProvider({ children }: { children: React.ReactNode }) {
         case 'event':
           setDetections(msg.event.detections);
           setLastEvent(msg.event);
+          // Bounded: this is a live diagnostic aid, not a log. The CSV on the card is
+          // the record; an unbounded array here would just grow until the app died.
+          setRecentEvents((prev) => [msg.event, ...prev].slice(0, 25));
           setRecording(false);
           // cool= is the REMAINDER at send time, not the total — the burst already
           // consumed most of the window, so counting the full duration from here
@@ -287,7 +295,7 @@ export function TrapProvider({ children }: { children: React.ReactNode }) {
   const value = useMemo<TrapContextValue>(
     () => ({
       state, status, diag, mem, sd, detections, beamBlocked, lastEvent, wifi,
-      recording, cooldownUntil,
+      recentEvents, recording, cooldownUntil,
       path, entries, listing, found, scanError, lastError, clearError,
       config, configNote, clearConfigNote, fetchConfig, setConfig, reboot,
       startScan, stopScan, connect, disconnect, refresh,
@@ -296,7 +304,7 @@ export function TrapProvider({ children }: { children: React.ReactNode }) {
     }),
     [
       state, status, diag, mem, sd, detections, beamBlocked, lastEvent, wifi,
-      recording, cooldownUntil,
+      recentEvents, recording, cooldownUntil,
       path, entries, listing, found, scanError, lastError, clearError,
       config, configNote, clearConfigNote, fetchConfig, setConfig, reboot,
       startScan, stopScan, connect, disconnect, refresh,

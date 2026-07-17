@@ -9,7 +9,7 @@ function ok(v?: string) {
 }
 
 export default function DashboardScreen() {
-  const { status, diag, mem, sd, detections, beamBlocked, lastEvent, recording, cooldownUntil, refresh, disconnect } =
+  const { status, diag, mem, sd, detections, beamBlocked, lastEvent, recentEvents, recording, cooldownUntil, refresh, disconnect } =
     useTrap();
   // Local 1 Hz tick. The countdown is driven from cooldownUntil rather than polled:
   // the whole window is ~15s, so no poll rate the trap can survive would render it
@@ -122,6 +122,43 @@ export default function DashboardScreen() {
         </Card>
       ) : null}
 
+      {/* A group switched off is a degraded state the operator chose — and must keep
+          seeing, or "why is the count low?" becomes a mystery weeks later. */}
+      {status.beams && status.beams !== 'AB' ? (
+        <Card>
+          <Text style={[styles.stateText, { color: theme.warn }]}>
+            ⚠️ Running on beam {status.beams} only
+          </Text>
+          <Text style={styles.stateHint}>
+            The other receiver group is disabled, so anything crossing it alone won't be counted. Re-enable it in
+            Settings once the fault is fixed.
+          </Text>
+        </Card>
+      ) : null}
+
+      {recentEvents.length > 0 ? (
+        <Card title="Recent detections">
+          <Text style={styles.stateHint}>
+            Which receiver group fired. A run of single-group hits (all A or all B) points at a faulty LED or receiver in
+            the other group — that's the one to disable in Settings.
+          </Text>
+          {recentEvents.slice(0, 12).map((e, i) => (
+            <View key={`${e.detections}:${i}`} style={styles.evRow}>
+              <Text style={styles.evNum}>#{e.detections}</Text>
+              <Text style={styles.evTime}>{e.time || '—'}</Text>
+              <Text
+                style={[
+                  styles.evBeams,
+                  { color: e.beams === 'AB' ? theme.accent : theme.warn },
+                ]}
+              >
+                {e.beams === 'AB' ? 'A+B' : e.beams === 'A' ? 'A only' : e.beams === 'B' ? 'B only' : (e.beams ?? '?')}
+              </Text>
+            </View>
+          ))}
+        </Card>
+      ) : null}
+
       <Card title="Component health">
         {components.map(([label, val]) => (
           <View key={label} style={styles.compRow}>
@@ -173,6 +210,17 @@ const styles = StyleSheet.create({
   },
   stateText: { fontWeight: '700', textAlign: 'center' },
   stateHint: { color: theme.textDim, fontSize: 12, textAlign: 'center', marginTop: 4 },
+  evRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 6,
+    borderBottomWidth: 1,
+    borderBottomColor: theme.border,
+    gap: 8,
+  },
+  evNum: { color: theme.textDim, fontFamily: 'monospace', fontSize: 12, width: 44 },
+  evTime: { color: theme.text, fontFamily: 'monospace', fontSize: 12, flex: 1 },
+  evBeams: { fontWeight: '700', fontSize: 12 },
   compRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 6 },
   compName: { color: theme.text, flex: 1 },
   compVal: { fontWeight: '700' },

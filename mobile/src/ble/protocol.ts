@@ -53,6 +53,8 @@ export interface TrapStatus {
   /** USB mass-storage mode: a host owns the SD card and detection is STOPPED (F8).
    *  The trap reboots itself back into detection on eject or after an idle timeout. */
   usbMode?: boolean;
+  /** Enabled receiver groups, e.g. "AB" or "A". Anything but "AB" is degraded. */
+  beams?: string;
 }
 
 export interface TrapDiag {
@@ -103,6 +105,9 @@ export interface TrapConfig {
   passkey: string;
   /** ms between frames; fixed in firmware, sent so the app can show burst duration. */
   burstMs: number;
+  /** Receiver group kill switches. At least one is always on. */
+  beamA: boolean;
+  beamB: boolean;
 }
 
 export interface DetectionEvent {
@@ -113,6 +118,9 @@ export interface DetectionEvent {
   /** Seconds of cooldown REMAINING when the trap sent this — not the total. The
    *  ~11s burst has already consumed most of the window by the time EVENT lands. */
   cooldown?: number;
+  /** Which receiver group(s) fired: "AB" both, "A"/"B" one. This is the signal for
+   *  spotting a faulty group — a run of single-group hits points at the culprit. */
+  beams?: string;
 }
 
 /** A parsed notify line, discriminated by `kind`. */
@@ -172,6 +180,7 @@ export function parseLine(line: string): TrapMessage {
         recording: m.rec != null ? m.rec === '1' : undefined,
         cooldown: m.cool != null ? parseInt(m.cool, 10) : undefined,
         usbMode: m.usb != null ? m.usb === '1' : undefined,
+        beams: m.beams || undefined,
       },
     };
   }
@@ -206,6 +215,7 @@ export function parseLine(line: string): TrapMessage {
         frames: parseInt(m.frames, 10) || 0,
         dir: m.dir || '',
         cooldown: m.cool != null ? parseInt(m.cool, 10) : undefined,
+        beams: m.beams || undefined,
       },
     };
   }
@@ -250,6 +260,8 @@ export function parseLine(line: string): TrapMessage {
         coolMin: parseInt(m.coolmin, 10) || 0,
         passkey: m.passkey || '',
         burstMs: parseInt(m.burstms, 10) || 1000,
+        beamA: m.beama !== '0',
+        beamB: m.beamb !== '0',
       },
     };
   }
