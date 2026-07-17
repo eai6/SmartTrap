@@ -5,12 +5,12 @@ name: Build Android APK
 #  - run manually (Actions tab -> Run workflow) -> builds and leaves the APK as a
 #    downloadable workflow artifact, so you can test the pipeline without tagging
 #
-# The APK is signed with the Expo template's debug key (CN=Android Debug), the same
-# key a local `gradlew assembleRelease` uses — so its fingerprint is stable across
-# runs and users can update in place. That is fine for internal distribution; it is
-# NOT a production key (anyone can sign an app that overwrites it, and Play rejects
-# it). To ship for real, add a keystore via repo secrets and point signingConfig at
-# it — see the commented block in mobile/android/app/build.gradle.
+# Signing: uses the PRODUCTION keystore when the ANDROID_KEYSTORE_* repo secrets are
+# present (they are), applied by the mobile/plugins/withReleaseSigning.js config
+# plugin so it survives `expo prebuild`. Falls back to the debug key when the secrets
+# are absent (a fork, a secret-less PR) so those builds still succeed rather than
+# fail. The keystore lives only in the secret and on the runner — never in the repo.
+# Fingerprint (permanent app identity): SHA-1 07:34:9D:1B:2D:23:B9:C0:...
 
 on:
   push:
@@ -27,6 +27,10 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      # True only when the signing secrets exist. Lets a fork or a secret-less PR
+      # still build (debug-signed) instead of failing.
+      HAS_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_B64 != '' }}
     defaults:
       run:
         working-directory: mobile
@@ -55,10 +59,34 @@ jobs:
       - name: Prebuild native project
         run: npx expo prebuild -p android --no-install
 
+      # Decode the production keystore from the secret into the app module. Never in
+      # the repo; exists only on this ephemeral runner. The withReleaseSigning plugin
+      # (applied during prebuild) makes build.gradle pick it up.
+      - name: Decode release keystore
+        if: env.HAS_KEYSTORE == 'true'
+        run: echo "$ANDROID_KEYSTORE_B64" | base64 -d > android/app/release.jks
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+
       - name: Build release APK
         run: |
           chmod +x android/gradlew
-          cd android && ./gradlew assembleRelease --no-daemon
+          cd android
+          if [ -f app/release.jks ]; then
+            echo "Building with the PRODUCTION keystore"
+            ./gradlew assembleRelease --no-daemon \
+              -PRELEASE_STORE_FILE=release.jks \
+              -PRELEASE_STORE_PASSWORD="$RELEASE_STORE_PASSWORD" \
+              -PRELEASE_KEY_ALIAS="$RELEASE_KEY_ALIAS" \
+              -PRELEASE_KEY_PASSWORD="$RELEASE_KEY_PASSWORD"
+          else
+            echo "No keystore secret present — building DEBUG-signed"
+            ./gradlew assembleRelease --no-daemon
+          fi
+        env:
+          RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
 
       # Give the artifact a versioned, human-readable name. On a tag that is the tag;
       # on a manual run it is the short commit SHA, so two manual builds don't collide.
