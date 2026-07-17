@@ -157,6 +157,51 @@ you do. While it is `FAIL`, `STATUS` reports `time=unknown` and events are filed
 DETECTIONS:142
 ```
 
+### CONFIG / SET — runtime settings *(bonded link required)*
+Settings live in the trap's NVS and survive reboots. `CONFIG` reads them:
+```
+CONFIG:name=SmartTrap_001,burst=10,cool=15,coolmin=15,passkey=123456,burstms=1000
+```
+`SET:<key>=<value>` writes one key. The trap replies `OK:SET:<key>` (plus `:REBOOT` when
+the change needs a restart), optionally a `NOTE:`, then **echoes the effective `CONFIG`** —
+so the app never has to guess what actually took:
+```
+SET:burst=30
+  → OK:SET:burst
+    NOTE:cooldown raised to 35s to cover the burst
+    CONFIG:name=SmartTrap_001,burst=30,cool=35,coolmin=35,passkey=123456,burstms=1000
+```
+
+| Key | Range | Effect |
+|---|---|---|
+| `burst` | 1–60 frames | Images per detection. Duration = `burst × burstms + 300ms` warmup. |
+| `cool` | 1–3600 s, **≥ `coolmin`** | Post-detection blind window, timed from detection. |
+| `name` | 1–20 chars | BLE advertised name + WiFi SSID. **Needs reboot.** |
+| `passkey` | exactly 6 digits | BLE pairing passkey. **Needs reboot.** |
+
+**`cool` and `burst` are coupled, and the firmware enforces it.** The cooldown must exceed
+the burst duration or the window expires *inside* the capture and stops suppressing anything
+— every break the instant a burst ends would count, which is the double-counting the cooldown
+exists to prevent. `coolmin` is the floor implied by the current `burst` (burst duration + 4 s).
+Raising `burst` **auto-raises `cool`** to the new floor and says so via `NOTE:`; lowering
+`cool` below the floor is **rejected** with `ERROR:CooldownTooShort:<floor>` rather than
+clamped, because a clamp turns a typo into a setting you didn't ask for.
+
+Rejections change nothing: `ERROR:BurstRange`, `ERROR:CooldownRange`,
+`ERROR:CooldownTooShort:<floor>`, `ERROR:NameLength`, `ERROR:PasskeyFormat`,
+`ERROR:UnknownKey`, `ERROR:BadSet`.
+
+**Changing `passkey` does not break existing bonds** — a bond keys on the LTK, not the
+passkey, so paired phones keep working and only *new* pairings need the new code. Lose it and
+unpair every phone, and the trap needs re-flashing.
+
+### REBOOT *(bonded link required)*
+```
+REBOOT  →  OK:REBOOT
+```
+Restarts the trap. Needed to apply `name`/`passkey`, both of which are baked in at
+`NimBLEDevice::init()`.
+
 ### Live detection push (unsolicited)
 A detection pushes **two** lines, ~11 seconds apart — the burst blocks `loop()` for its whole
 duration, and without the first line the app would look idle through the most interesting

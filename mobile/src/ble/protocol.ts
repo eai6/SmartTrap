@@ -24,6 +24,10 @@ export const Cmd = {
   del: (name: string) => `DELETE:${name}`,
   reset: () => 'RESET',
   setTime: (iso: string) => `SETTIME:${iso}`, // "YYYY-MM-DD HH:MM:SS"
+  config: () => 'CONFIG',
+  /** One key at a time; the trap echoes the effective CONFIG after each. */
+  set: (key: string, value: string | number) => `SET:${key}=${value}`,
+  reboot: () => 'REBOOT',
   wifiOn: () => 'WIFI:ON',
   wifiOff: () => 'WIFI:OFF',
   usb: () => 'USB',
@@ -86,6 +90,21 @@ export interface WifiInfo {
   url: string;
 }
 
+/** Runtime settings, editable over BLE and stored in the trap's NVS. */
+export interface TrapConfig {
+  name: string;
+  /** Frames captured per detection. */
+  burst: number;
+  /** Post-detection blind window, seconds, measured from the moment of detection. */
+  cool: number;
+  /** Smallest cooldown the current burst allows — the firmware refuses anything
+   *  below this, because a cooldown shorter than the burst never fires at all. */
+  coolMin: number;
+  passkey: string;
+  /** ms between frames; fixed in firmware, sent so the app can show burst duration. */
+  burstMs: number;
+}
+
 export interface DetectionEvent {
   detections: number;
   time: string;
@@ -115,6 +134,8 @@ export type TrapMessage =
   | { kind: 'cancelled' }
   | { kind: 'wifi'; wifi: WifiInfo }
   | { kind: 'wifiDown' }
+  | { kind: 'config'; config: TrapConfig }
+  | { kind: 'note'; text: string }
   | { kind: 'ok'; context: string }
   | { kind: 'deleted'; name: string }
   | { kind: 'resetOk' }
@@ -217,6 +238,22 @@ export function parseLine(line: string): TrapMessage {
     return { kind: 'wifi', wifi: { ssid: m.SSID, pass: m.PASS, ip: m.IP, url: m.URL } };
   }
   if (text === 'WIFI:DOWN') return { kind: 'wifiDown' };
+
+  if (text.startsWith('CONFIG:')) {
+    const m = kv(text.slice(7));
+    return {
+      kind: 'config',
+      config: {
+        name: m.name || '',
+        burst: parseInt(m.burst, 10) || 0,
+        cool: parseInt(m.cool, 10) || 0,
+        coolMin: parseInt(m.coolmin, 10) || 0,
+        passkey: m.passkey || '',
+        burstMs: parseInt(m.burstms, 10) || 1000,
+      },
+    };
+  }
+  if (text.startsWith('NOTE:')) return { kind: 'note', text: text.slice(5) };
 
   if (text.startsWith('OK:')) return { kind: 'ok', context: text.slice(3) };
   if (text.startsWith('DELETED:')) return { kind: 'deleted', name: text.slice(8) };

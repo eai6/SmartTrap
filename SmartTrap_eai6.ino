@@ -62,6 +62,7 @@
 #include "USBMSC.h"
 #include <Wire.h>
 #include <RTClib.h>
+#include <Preferences.h>   // NVS-backed runtime settings (see `cfg`)
 // NOTE: the debug-LCD include lives with the DEBUG_LCD #define further down, not
 // here — it has to come *after* the define or the #if evaluates 0 and silently
 // skips the include.
@@ -149,14 +150,29 @@
 // CONFIGURATION
 // ============================================================================
 
-#define DEVICE_NAME         "SmartTrap_001"
+// ── Runtime settings, editable from the app ──────────────────────────────────
+// These are FIRST-BOOT DEFAULTS. The live values live in `cfg` (below), are held
+// in NVS, and are what the code must read. Changing a #define here only affects a
+// trap that has never been configured.
+#define DEFAULT_DEVICE_NAME "SmartTrap_001"
+#define DEFAULT_BURST_COUNT 10
+#define DEFAULT_COOLDOWN_S  15
+#define DEFAULT_PASSKEY     123456
+
+// Bounds. Rejected outright rather than clamped, so a typo can't quietly become a
+// different setting than the one you asked for.
+#define CFG_BURST_MIN       1
+#define CFG_BURST_MAX       60      // 60 frames = a ~60s burst; see the note in cfgApplyCooldownFloor
+#define CFG_COOLDOWN_MIN_S  1
+#define CFG_COOLDOWN_MAX_S  3600
+#define CFG_NAME_MAX        20      // must fit the 31-byte scan response alongside its header
+
 #define FIRMWARE_VERSION    "2.0"
 
 // ── BLE ──────────────────────────────────────────────────────────────────────
 #define BLE_SERVICE_UUID    "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
 #define BLE_NOTIFY_UUID     "beb5483e-36e1-4688-b7f5-ea07361b26a8"  // device → phone
 #define BLE_CMD_UUID        "beb5483e-36e1-4688-b7f5-ea07361b26a9"  // phone → device
-#define BLE_PASSKEY         123456      // 6-digit pairing passkey
 #define REQUIRE_AUTH        true        // gate data commands behind an encrypted link
 #define AUTH_PASSWORD       "smart2025" // legacy plaintext fallback (old web client)
 
@@ -178,25 +194,27 @@
 #define DAILY_PHOTO_HOUR_2  -1
 
 // ── Recording (on IR detection) ──────────────────────────────────────────────
-#define JPEG_BURST_COUNT        10
+// Frame count is runtime now — cfg.burstCount. The interval stays compile-time:
+// exposing it as well would let the app change burst DURATION by two different
+// routes, and the cooldown floor below has to be re-derived on every such change.
+// One knob for duration is enough until there's a reason for two.
 #define JPEG_BURST_INTERVAL_MS  1000
-#define RECORDING_DURATION  (JPEG_BURST_COUNT * JPEG_BURST_INTERVAL_MS)
+#define BURST_WARMUP_MS         300     // the warmup frame + settle before frame 1
 #define AUDIO_SAMPLE_RATE    16000
 #define AUDIO_BITS           16
 
-// ── Post-detection cooldown ──────────────────────────────────────────────────
-// Blind time after a moth = this window, measured from the moment of DETECTION.
-// The ~10.8s JPEG burst (JPEG_BURST_COUNT * JPEG_BURST_INTERVAL_MS + warmup) runs
-// with the IR interrupt disabled and sits INSIDE this window, so the trap is idle
-// for roughly (this - 10.8s) once the burst finishes.
+// Blind time after a moth = cfg.cooldownS, measured from the moment of DETECTION.
+// The burst runs with the IR interrupt disabled and sits INSIDE that window, so the
+// trap is idle for roughly (cooldown - burst) once the burst finishes.
 //
-// Was 60000, and timed from the END of the burst — which stacked ~11s of recording
-// on top of the full 60s for ~71s blind per moth. That is a long time to ignore a
-// maize field, and it was invisible from the app.
+// Was 60s and timed from the END of the burst — stacking ~11s of recording on top of
+// the full 60 for ~71s blind per moth, invisible from the app.
 //
-// Must stay > RECORDING_DURATION or the window expires before the burst even ends,
-// and the cooldown stops doing anything at all.
-#define POST_DETECTION_COOLDOWN_MS  15000
+// The cooldown MUST exceed the burst duration or the window expires before the burst
+// ends and the cooldown stops doing anything at all. Now that both are user-editable,
+// that is no longer a comment for a maintainer to respect — it is a rule the firmware
+// has to enforce. See cfgCooldownFloorS() / cfgApplyCooldownFloor().
+#define RECORDING_DURATION_MS(frames)  ((frames) * JPEG_BURST_INTERVAL_MS + BURST_WARMUP_MS)
 
 // ── USB mass-storage offload (F8) ────────────────────────────────────────────
 // USB MSC is EXCLUSIVE: while the host holds the card, the trap must not write to
@@ -262,6 +280,47 @@ unsigned long lastBeamHealthCheck = 0;
 bool beamBlockedWarning = false;
 
 unsigned long detectionCount = 0;
+
+// ── Runtime settings (NVS-backed, editable from the app) ─────────────────────
+// Read these, never the DEFAULT_* defines. cooldownS is stored in SECONDS because
+// that is the unit the operator thinks in and the unit the protocol speaks; the ISR
+// converts once, at the comparison.
+Preferences prefs;
+struct TrapConfig {
+    int    burstCount;      // frames per detection
+    int    cooldownS;       // post-detection blind window, from the moment of detection
+    String name;            // BLE advertised name + WiFi SoftAP SSID
+    int    passkey;         // 6-digit BLE pairing passkey
+} cfg = { DEFAULT_BURST_COUNT, DEFAULT_COOLDOWN_S, DEFAULT_DEVICE_NAME, DEFAULT_PASSKEY };
+
+// What the ISR actually compares against. cfg.cooldownS is the operator's value, in
+// the unit they think in; this is the derived one, mirrored on every config change.
+// It exists because the ISR must not reach into `cfg` — that struct holds a String,
+// so it can't be volatile, and F14 is precisely the bug where the ISR reads a
+// non-volatile value its neighbours got a barrier for. 32-bit, so the read is atomic.
+volatile unsigned long cooldownWindowMs = (unsigned long)DEFAULT_COOLDOWN_S * 1000UL;
+
+// Smallest cooldown that still means anything for a given burst: the burst itself
+// plus a margin, so there is a real idle gap rather than the window expiring inside
+// the capture. 4s is arbitrary but non-zero on purpose — a cooldown that ends the
+// instant the burst does would re-arm mid-shutter-settle.
+int cfgCooldownFloorS(int burstCount) {
+    return (RECORDING_DURATION_MS(burstCount) + 999) / 1000 + 4;
+}
+
+// The rule that used to be a comment. Returns true if it had to move the cooldown,
+// so callers can tell the operator rather than silently rewriting their setting.
+bool cfgApplyCooldownFloor() {
+    int floorS = cfgCooldownFloorS(cfg.burstCount);
+    if (cfg.cooldownS < floorS) { cfg.cooldownS = floorS; return true; }
+    return false;
+}
+
+// Call after ANY change to cfg.cooldownS. Single writer (loop task), and the ISR
+// only ever reads — so no lock is needed, but the mirror must never be forgotten.
+void cfgSyncDerived() {
+    cooldownWindowMs = (unsigned long)cfg.cooldownS * 1000UL;
+}
 
 struct SensorData {
     String timestamp;
@@ -456,6 +515,8 @@ void cmdGet(const String& name);
 void cmdDelete(const String& name);
 void cmdReset();
 void cmdSetTime(const String& iso);
+void cmdConfig();
+void cmdSet(const String& body);
 String joinPath(const String& base, const String& leaf);
 bool removePathRecursive(const String& path);
 
@@ -466,15 +527,56 @@ void httpHandleList();
 void httpHandleFile();
 void httpHandleEvents();
 
+// ============================================================================
+// RUNTIME SETTINGS (NVS)
+// ============================================================================
+
+void cfgLoad() {
+    prefs.begin("smarttrap", true);              // read-only
+    cfg.burstCount = prefs.getInt("burst", DEFAULT_BURST_COUNT);
+    cfg.cooldownS  = prefs.getInt("cool", DEFAULT_COOLDOWN_S);
+    cfg.name       = prefs.getString("name", DEFAULT_DEVICE_NAME);
+    cfg.passkey    = prefs.getInt("passkey", DEFAULT_PASSKEY);
+    prefs.end();
+    cfgSyncDerived();
+
+    // Re-validate on the way in. NVS survives firmware changes, so a value that was
+    // legal under an older build (or a flash that got scribbled on) can arrive here
+    // out of range. Refusing to trust our own storage is cheaper than a trap that
+    // boots with burstCount = 0 and never records anything.
+    if (cfg.burstCount < CFG_BURST_MIN || cfg.burstCount > CFG_BURST_MAX) cfg.burstCount = DEFAULT_BURST_COUNT;
+    if (cfg.cooldownS < CFG_COOLDOWN_MIN_S || cfg.cooldownS > CFG_COOLDOWN_MAX_S) cfg.cooldownS = DEFAULT_COOLDOWN_S;
+    if (cfg.name.length() == 0 || cfg.name.length() > CFG_NAME_MAX) cfg.name = DEFAULT_DEVICE_NAME;
+    if (cfg.passkey < 0 || cfg.passkey > 999999) cfg.passkey = DEFAULT_PASSKEY;
+
+    if (cfgApplyCooldownFloor()) {
+        Serial.printf("[CFG] cooldown raised to %ds to cover a %d-frame burst\n",
+                      cfg.cooldownS, cfg.burstCount);
+    }
+    cfgSyncDerived();
+    Serial.printf("[CFG] name=%s burst=%d cool=%ds passkey=%06d\n",
+                  cfg.name.c_str(), cfg.burstCount, cfg.cooldownS, cfg.passkey);
+}
+
+void cfgSave() {
+    prefs.begin("smarttrap", false);             // read-write
+    prefs.putInt("burst", cfg.burstCount);
+    prefs.putInt("cool", cfg.cooldownS);
+    prefs.putString("name", cfg.name);
+    prefs.putInt("passkey", cfg.passkey);
+    prefs.end();
+}
+
 // Seconds remaining in the post-detection cooldown; 0 when not cooling down.
 // One definition shared by the ISR's gate, the LCD, STATUS and the heartbeat, so
 // they cannot disagree about whether the trap is blind. Rounds up: reporting "0s"
 // while the ISR is still rejecting breaks is exactly the confusion this fixes.
 unsigned long cooldownRemainingS() {
     if (!hasDetected) return 0;
+    unsigned long window = cooldownWindowMs;
     unsigned long elapsed = millis() - lastDetectionTime;
-    if (elapsed >= POST_DETECTION_COOLDOWN_MS) return 0;
-    return (POST_DETECTION_COOLDOWN_MS - elapsed + 999) / 1000;
+    if (elapsed >= window) return 0;
+    return (window - elapsed + 999) / 1000;
 }
 
 // ============================================================================
@@ -484,7 +586,7 @@ unsigned long cooldownRemainingS() {
 void IRAM_ATTR irBeamBreakISR() {
     unsigned long now = millis();
     if (now - lastIRTime < IR_DEBOUNCE_MS) return;
-    if (hasDetected && now - lastDetectionTime < POST_DETECTION_COOLDOWN_MS) return;
+    if (hasDetected && now - lastDetectionTime < cooldownWindowMs) return;
     irTriggered = true;
     lastIRTime = now;
     irTransitionCount++;
@@ -680,6 +782,12 @@ void setup() {
     Serial.println("╚══════════════════════════════════════════╝");
     Serial.println();
 
+    // Before initBLE(): the advertised name and the pairing passkey are baked in at
+    // NimBLEDevice::init(), so loading settings after it would advertise the old name
+    // and pair with the old passkey until the next reboot — the settings would look
+    // saved and not be in effect.
+    cfgLoad();
+
     wakeUp();
     initComponents();
     initBLE();
@@ -703,7 +811,7 @@ void setup() {
     Serial.printf("│  Camera:      %s                         │\n", cameraOK ? "OK" : "FAIL");
     Serial.printf("│  Microphone:  %s                         │\n", micOK ? "OK" : "FAIL");
     Serial.printf("│  SD Card:     %s                         │\n", sdOK ? "OK" : "FAIL");
-    Serial.printf("│  BLE:         advertising as %s\n", DEVICE_NAME);
+    Serial.printf("│  BLE:         advertising as %s\n", cfg.name.c_str());
     Serial.println("└──────────────────────────────────────────┘");
 
     if (isActiveHours) {
@@ -911,7 +1019,7 @@ void createDirectory(String path) {
 
 int captureJPEGBurst(String eventDir, String timestamp) {
     Serial.printf("[JPEG] Starting burst: %d frames, dir=%s\n",
-        JPEG_BURST_COUNT, eventDir.c_str());
+        cfg.burstCount, eventDir.c_str());
 
     if (!cameraOK) {
         Serial.println("[JPEG] ABORT: cameraOK is false");
@@ -929,19 +1037,19 @@ int captureJPEGBurst(String eventDir, String timestamp) {
 
     int captured = 0;
 
-    for (int i = 0; i < JPEG_BURST_COUNT; i++) {
+    for (int i = 0; i < cfg.burstCount; i++) {
         unsigned long frameStart = millis();
 
         // loop() is blocked for the whole burst, so the 1 Hz status tick isn't
         // running — draw progress here or the LCD appears frozen for ~11s.
-        dbgLcdLine2("Frame " + String(i + 1) + "/" + String(JPEG_BURST_COUNT));
+        dbgLcdLine2("Frame " + String(i + 1) + "/" + String(cfg.burstCount));
 
         camera_fb_t* fb = esp_camera_fb_get();
 
         if (!fb) {
-            Serial.printf("[JPEG] Frame %d/%d -- NULL\n", i + 1, JPEG_BURST_COUNT);
+            Serial.printf("[JPEG] Frame %d/%d -- NULL\n", i + 1, cfg.burstCount);
         } else if (fb->len == 0) {
-            Serial.printf("[JPEG] Frame %d/%d -- empty\n", i + 1, JPEG_BURST_COUNT);
+            Serial.printf("[JPEG] Frame %d/%d -- empty\n", i + 1, cfg.burstCount);
             esp_camera_fb_return(fb);
         } else {
             char frameNum[4];
@@ -955,14 +1063,14 @@ int captureJPEGBurst(String eventDir, String timestamp) {
                 if (written == fb->len) {
                     captured++;
                     Serial.printf("[JPEG] Frame %d/%d saved: %d bytes\n",
-                        i + 1, JPEG_BURST_COUNT, written);
+                        i + 1, cfg.burstCount, written);
                 } else {
                     Serial.printf("[JPEG] Frame %d/%d -- partial write %d/%d\n",
-                        i + 1, JPEG_BURST_COUNT, written, fb->len);
+                        i + 1, cfg.burstCount, written, fb->len);
                 }
             } else {
                 Serial.printf("[JPEG] Frame %d/%d -- SD open FAILED\n",
-                    i + 1, JPEG_BURST_COUNT);
+                    i + 1, cfg.burstCount);
             }
 
             esp_camera_fb_return(fb);
@@ -974,7 +1082,7 @@ int captureJPEGBurst(String eventDir, String timestamp) {
         }
     }
 
-    Serial.printf("[JPEG] Burst complete: %d/%d frames saved\n", captured, JPEG_BURST_COUNT);
+    Serial.printf("[JPEG] Burst complete: %d/%d frames saved\n", captured, cfg.burstCount);
     return captured;
 }
 
@@ -1183,14 +1291,14 @@ class CmdCallbacks : public NimBLECharacteristicCallbacks {
 };
 
 void initBLE() {
-    NimBLEDevice::init(DEVICE_NAME);
+    NimBLEDevice::init(cfg.name.c_str());
     NimBLEDevice::setPower(9);   // 2.x takes dBm directly; the ESP_PWR_LVL_P9 enum is gone
 
     // Bonded + passkey pairing (encrypted link). The trap "displays" the passkey
     // (it's fixed in firmware); the phone enters it on first connect.
     NimBLEDevice::setSecurityAuth(true, true, true);   // bond, MITM, secure-connections
     NimBLEDevice::setSecurityIOCap(BLE_HS_IO_DISPLAY_ONLY);
-    NimBLEDevice::setSecurityPasskey(BLE_PASSKEY);
+    NimBLEDevice::setSecurityPasskey(cfg.passkey);
 
     bleServer = NimBLEDevice::createServer();
     bleServer->setCallbacks(new ServerCallbacks());
@@ -1235,13 +1343,13 @@ void initBLE() {
     // invisible to anyone looking for "SmartTrap_001". 1.4.x tolerated the reverse
     // order; 2.x does not. Verified over the air: name was empty until this swap.
     adv->enableScanResponse(true);            // 2.x rename of setScanResponse()
-    if (!adv->setName(DEVICE_NAME)) {         // returns bool — do NOT ignore it
+    if (!adv->setName(cfg.name.c_str())) {         // returns bool — do NOT ignore it
         Serial.println("[BLE] *** WARNING: advertised name was REJECTED — the trap will "
-                       "be nameless in scanners. Shorten DEVICE_NAME. ***");
+                       "be nameless in scanners. Shorten it via SET:name. ***");
     }
     NimBLEDevice::startAdvertising();
 
-    Serial.printf("[BLE] Advertising as \"%s\" (passkey %06d)\n", DEVICE_NAME, BLE_PASSKEY);
+    Serial.printf("[BLE] Advertising as \"%s\" (passkey %06d)\n", cfg.name.c_str(), cfg.passkey);
 }
 
 // Send one line to the phone (newline-terminated so the app can frame it).
@@ -1325,8 +1433,80 @@ void handleCommand(const String& raw) {
     if (cmd == "WIFI:ON")             { wifiStart(); return; }
     if (cmd == "WIFI:OFF")            { wifiStop(); return; }
     if (cmd == "USB")                 { bleSend(startUSBMassStorage() ? "OK:USB" : "ERROR:NoSD"); return; }
+    if (cmd == "CONFIG")              { cmdConfig(); return; }
+    if (cmd.startsWith("SET:"))       { cmdSet(cmd.substring(4)); return; }
+    if (cmd == "REBOOT")              { bleSend("OK:REBOOT"); delay(200); ESP.restart(); return; }
 
     bleSend("ERROR:UnknownCommand");
+}
+
+// ── runtime settings over BLE ────────────────────────────────────────────────
+
+// Always report the EFFECTIVE values — what the trap will actually do, not what was
+// asked for. `coolmin` is the floor implied by the current burst, so the app can
+// show a valid range instead of guessing and getting an error.
+void cmdConfig() {
+    String s = "CONFIG:name=" + cfg.name +
+               ",burst=" + String(cfg.burstCount) +
+               ",cool=" + String(cfg.cooldownS) +
+               ",coolmin=" + String(cfgCooldownFloorS(cfg.burstCount)) +
+               ",passkey=" + String(cfg.passkey) +
+               ",burstms=" + String(JPEG_BURST_INTERVAL_MS);
+    bleSend(s);
+}
+
+// SET:key=value — one key at a time. Rejects out-of-range rather than clamping: a
+// clamp turns a typo into a different setting that looks accepted.
+void cmdSet(const String& body) {
+    int eq = body.indexOf('=');
+    if (eq <= 0) { bleSend("ERROR:BadSet"); return; }
+    String key = body.substring(0, eq); key.trim();
+    String val = body.substring(eq + 1); val.trim();
+
+    bool needsReboot = false;
+    String note;
+
+    if (key == "burst") {
+        int n = val.toInt();
+        if (n < CFG_BURST_MIN || n > CFG_BURST_MAX) { bleSend("ERROR:BurstRange"); return; }
+        cfg.burstCount = n;
+        // The coupling, enforced rather than documented. A 30-frame burst runs ~30.8s;
+        // leaving a 15s cooldown would let the window expire mid-capture, so every
+        // break the instant the burst ended would count — the double-counting the
+        // cooldown exists to prevent. Raise it and SAY SO; silently rewriting the
+        // operator's setting is how you end up not trusting your own data.
+        if (cfgApplyCooldownFloor()) note = "cooldown raised to " + String(cfg.cooldownS) + "s to cover the burst";
+        cfgSyncDerived();
+
+    } else if (key == "cool") {
+        int n = val.toInt();
+        if (n < CFG_COOLDOWN_MIN_S || n > CFG_COOLDOWN_MAX_S) { bleSend("ERROR:CooldownRange"); return; }
+        int floorS = cfgCooldownFloorS(cfg.burstCount);
+        if (n < floorS) { bleSend("ERROR:CooldownTooShort:" + String(floorS)); return; }
+        cfg.cooldownS = n;
+        cfgSyncDerived();
+
+    } else if (key == "name") {
+        if (val.length() == 0 || val.length() > CFG_NAME_MAX) { bleSend("ERROR:NameLength"); return; }
+        cfg.name = val;
+        needsReboot = true;      // the name is baked in at NimBLEDevice::init()
+
+    } else if (key == "passkey") {
+        if (val.length() != 6) { bleSend("ERROR:PasskeyFormat"); return; }
+        for (unsigned i = 0; i < val.length(); i++)
+            if (!isDigit(val[i])) { bleSend("ERROR:PasskeyFormat"); return; }
+        cfg.passkey = val.toInt();
+        needsReboot = true;      // set once, at NimBLE init
+
+    } else {
+        bleSend("ERROR:UnknownKey");
+        return;
+    }
+
+    cfgSave();
+    bleSend("OK:SET:" + key + (needsReboot ? ":REBOOT" : ""));
+    if (note.length()) bleSend("NOTE:" + note);
+    cmdConfig();                 // echo the effective config, so the app never guesses
 }
 
 // ── path helpers ─────────────────────────────────────────────────────────────
@@ -1351,7 +1531,7 @@ void cmdStatus() {
     char sched[16];
     sprintf(sched, "%02d:00-%02d:00", ACTIVE_START_HOUR, ACTIVE_END_HOUR);
 
-    String s = "STATUS:name=" + String(DEVICE_NAME) +
+    String s = "STATUS:name=" + cfg.name +
                ",v=" + String(FIRMWARE_VERSION) +
                ",uptime=" + String(upMin / 60) + "h" + String(upMin % 60) + "m" +
                ",time=" + time +
@@ -1561,12 +1741,12 @@ void wifiStart() {
     if (!ENABLE_WIFI) { bleSend("ERROR:WifiDisabled"); return; }
     if (wifiUp) {
         IPAddress ip = WiFi.softAPIP();
-        bleSend("WIFI:SSID=" + String(DEVICE_NAME) + ",PASS=" + String(WIFI_AP_PASSWORD) +
+        bleSend("WIFI:SSID=" + cfg.name + ",PASS=" + String(WIFI_AP_PASSWORD) +
                 ",IP=" + ip.toString() + ",URL=http://" + ip.toString() + "/");
         return;
     }
     WiFi.mode(WIFI_AP);
-    if (!WiFi.softAP(DEVICE_NAME, WIFI_AP_PASSWORD)) { bleSend("ERROR:WifiFailed"); return; }
+    if (!WiFi.softAP(cfg.name.c_str(), WIFI_AP_PASSWORD)) { bleSend("ERROR:WifiFailed"); return; }
     IPAddress ip = WiFi.softAPIP();
 
     httpServer.on("/api/list", httpHandleList);
@@ -1579,8 +1759,8 @@ void wifiStart() {
     httpServer.begin();
     wifiUp = true;
 
-    Serial.printf("[WIFI] SoftAP up: %s @ %s\n", DEVICE_NAME, ip.toString().c_str());
-    bleSend("WIFI:SSID=" + String(DEVICE_NAME) + ",PASS=" + String(WIFI_AP_PASSWORD) +
+    Serial.printf("[WIFI] SoftAP up: %s @ %s\n", cfg.name.c_str(), ip.toString().c_str());
+    bleSend("WIFI:SSID=" + cfg.name + ",PASS=" + String(WIFI_AP_PASSWORD) +
             ",IP=" + ip.toString() + ",URL=http://" + ip.toString() + "/");
 }
 

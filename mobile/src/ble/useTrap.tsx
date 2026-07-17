@@ -6,7 +6,7 @@
 import React, { createContext, useContext, useEffect, useMemo, useRef, useState, useCallback } from 'react';
 import { Device } from 'react-native-ble-plx';
 import { TrapClient, DownloadResult } from './TrapClient';
-import { Cmd, TrapStatus, TrapDiag, MemInfo, SdInfo, FileEntry, WifiInfo, DetectionEvent } from './protocol';
+import { Cmd, TrapStatus, TrapDiag, MemInfo, SdInfo, FileEntry, WifiInfo, DetectionEvent, TrapConfig } from './protocol';
 
 export type ConnState = 'disconnected' | 'scanning' | 'connecting' | 'ready';
 
@@ -32,6 +32,14 @@ interface TrapContextValue {
   /** Last `ERROR:` the trap sent that wasn't consumed by a download (M2). */
   lastError: string | null;
   clearError: () => void;
+  /** Runtime settings (NVS-backed on the trap). Null until CONFIG is fetched. */
+  config: TrapConfig | null;
+  /** Last NOTE: the trap sent — e.g. "cooldown raised to 35s to cover the burst". */
+  configNote: string | null;
+  clearConfigNote: () => void;
+  fetchConfig: () => Promise<void>;
+  setConfig: (key: string, value: string | number) => Promise<void>;
+  reboot: () => Promise<void>;
   // discovery
   found: Device[];
   scanError: string | null;
@@ -83,6 +91,8 @@ export function TrapProvider({ children }: { children: React.ReactNode }) {
   const [found, setFound] = useState<Device[]>([]);
   const [scanError, setScanError] = useState<string | null>(null);
   const [lastError, setLastError] = useState<string | null>(null);
+  const [config, setConfigState] = useState<TrapConfig | null>(null);
+  const [configNote, setConfigNote] = useState<string | null>(null);
 
   // Fold notify messages into state.
   useEffect(() => {
@@ -142,6 +152,15 @@ export function TrapProvider({ children }: { children: React.ReactNode }) {
           break;
         case 'wifiDown':
           setWifi(null);
+          break;
+        case 'config':
+          setConfigState(msg.config);
+          break;
+        case 'note':
+          // The trap telling us it adjusted something we asked for — e.g. raising the
+          // cooldown to cover a longer burst. Surfacing this is the difference between
+          // "my setting was changed" and "my setting was silently ignored".
+          setConfigNote(msg.text);
           break;
         case 'error':
           // M2: without this the switch dropped every ERROR: on the floor, so a
@@ -219,6 +238,17 @@ export function TrapProvider({ children }: { children: React.ReactNode }) {
   }, [client]);
 
   const clearError = useCallback(() => setLastError(null), []);
+  const clearConfigNote = useCallback(() => setConfigNote(null), []);
+  const fetchConfig = useCallback(() => client.send(Cmd.config()), [client]);
+  const setConfig = useCallback(
+    (key: string, value: string | number) => {
+      setConfigNote(null);
+      setLastError(null);
+      return client.send(Cmd.set(key, value));
+    },
+    [client],
+  );
+  const reboot = useCallback(() => client.send(Cmd.reboot()), [client]);
 
   const list = useCallback(
     async (p?: string) => {
@@ -259,6 +289,7 @@ export function TrapProvider({ children }: { children: React.ReactNode }) {
       state, status, diag, mem, sd, detections, beamBlocked, lastEvent, wifi,
       recording, cooldownUntil,
       path, entries, listing, found, scanError, lastError, clearError,
+      config, configNote, clearConfigNote, fetchConfig, setConfig, reboot,
       startScan, stopScan, connect, disconnect, refresh,
       list, cd, download, cancelDownload, del, reset, setTime,
       wifiOn, wifiOff, usbMode, send,
@@ -267,6 +298,7 @@ export function TrapProvider({ children }: { children: React.ReactNode }) {
       state, status, diag, mem, sd, detections, beamBlocked, lastEvent, wifi,
       recording, cooldownUntil,
       path, entries, listing, found, scanError, lastError, clearError,
+      config, configNote, clearConfigNote, fetchConfig, setConfig, reboot,
       startScan, stopScan, connect, disconnect, refresh,
       list, cd, download, cancelDownload, del, reset, setTime,
       wifiOn, wifiOff, usbMode, send,
